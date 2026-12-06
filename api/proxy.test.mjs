@@ -330,12 +330,14 @@ test('rejects Amazon home pages and short links as product URLs', () => {
   );
 });
 
-test('resolves amzlink.to and amzlink.com short links through the proxy', async () => {
+test('resolves Amazon short-link aliases through the proxy', async () => {
   const originalFetch = globalThis.fetch;
   const productUrl = 'https://www.amazon.com.br/dp/B0ABCDEFGH';
   globalThis.fetch = async (input) => {
     const requestUrl = new URL(String(input));
-    assert.ok(['amzlink.to', 'amzlink.com'].includes(requestUrl.hostname));
+    assert.ok([
+      'amzlink.to', 'amzlink.com', 'link.amazon', 'link.amazon.com', 'link.amazon.com.br'
+    ].includes(requestUrl.hostname));
     return new Response(
       `<meta property="og:url" content="${productUrl}">`,
       { status: 200, headers: { 'content-type': 'text/html' } }
@@ -343,7 +345,9 @@ test('resolves amzlink.to and amzlink.com short links through the proxy', async 
   };
 
   try {
-    for (const host of ['amzlink.to', 'amzlink.com']) {
+    for (const host of [
+      'amzlink.to', 'amzlink.com', 'link.amazon', 'link.amazon.com', 'link.amazon.com.br'
+    ]) {
       let payload;
       const res = {
         setHeader() {},

@@ -10,6 +10,7 @@ const ALLOWED_HOSTS = [
   'sho.pe',
   'amazon.com.br',
   'amazon.com',
+  'link.amazon',
   'amzn.to',
   'amzn.com',
   'a.co',
@@ -39,6 +40,9 @@ const AMAZON_SHORT_HOSTS = new Set([
   'amzn.to',
   'amzn.com',
   'a.co',
+  'link.amazon',
+  'link.amazon.com',
+  'link.amazon.com.br',
   'amzlink.to',
   'amzlink.com',
   'amzn.divulgador.link'
