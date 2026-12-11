@@ -1,3 +1,5 @@
+import { lookup as dnsLookup } from 'node:dns/promises';
+import { isIP } from 'node:net';
 import { timingSafeEqual } from 'node:crypto';
 
 const ALLOWED_HOSTS = [
@@ -22,6 +24,7 @@ const ALLOWED_HOSTS = [
   'divulgador.magalu.com',
   'magalu.me',
   'maga.lu',
+  'magazineluiza.onelink.me',
   'magalu.com.br'
 ];
 const MAX_REDIRECTS = 5;
@@ -47,17 +50,36 @@ const AMAZON_SHORT_HOSTS = new Set([
   'amzlink.com',
   'amzn.divulgador.link'
 ]);
-const EXACT_ALLOWED_HOSTS = new Set(['amzn.divulgador.link']);
+const EXACT_ALLOWED_HOSTS = new Set(['amzn.divulgador.link', 'magazineluiza.onelink.me']);
 const MAGALU_SHORT_HOSTS = new Set([
   'divulgador.magalu.com',
   'magalu.me',
-  'maga.lu'
+  'maga.lu',
+  'magazineluiza.onelink.me'
+]);
+const MAGALU_ALLOWED_HOSTS = new Set([
+  'magazineluiza.com.br',
+  'www.magazineluiza.com.br',
+  'magazinevoce.com.br',
+  'www.magazinevoce.com.br',
+  'magalu.com.br',
+  'www.magalu.com.br',
+  'divulgador.magalu.com',
+  'magalu.me',
+  'maga.lu',
+  'magazineluiza.onelink.me'
 ]);
 const MAGALU_PRODUCT_HOSTS = new Set([
   'magazineluiza.com.br',
   'www.magazineluiza.com.br',
   'magazinevoce.com.br',
-  'www.magazinevoce.com.br'
+  'www.magazinevoce.com.br',
+  'magalu.com.br',
+  'www.magalu.com.br'
+]);
+const MAGALU_IMAGE_HOSTS = new Set([
+  ...MAGALU_PRODUCT_HOSTS,
+  'a-static.mlcdn.com.br'
 ]);
 const REQUEST_TIMEOUT_MS = 8_000;
 const USER_AGENT =
@@ -79,6 +101,88 @@ const MERCADO_LIVRE_PROXY_RESPONSE_HEADERS = [
   'csrf-token'
 ];
 const MERCADO_LIVRE_PROXY_TIMEOUT_MS = 12_000;
+
+function isPublicAddress(address) {
+  const version = isIP(address);
+  if (version === 4) {
+    const [first, second, third, fourth] = address.split('.').map(Number);
+    if (![first, second, third, fourth].every(Number.isInteger)) return false;
+    return first !== 0 && first !== 10 && first !== 127 && first < 224 &&
+      !(first === 100 && second >= 64 && second <= 127) &&
+      !(first === 169 && second === 254) &&
+      !(first === 172 && second >= 16 && second <= 31) &&
+      !(first === 192 && (second === 0 || second === 168)) &&
+      !(first === 192 && second === 88 && third === 99) &&
+      !(first === 198 && (second === 18 || second === 19 || second === 51)) &&
+      !(first === 203 && second === 0 && third === 113);
+  }
+  if (version !== 6) return false;
+  const normalized = address.toLowerCase();
+  return normalized !== '::' && normalized !== '::1' &&
+    !normalized.startsWith('::ffff:') && !normalized.startsWith('fc') &&
+    !normalized.startsWith('fd') && !/^fe[89ab]/.test(normalized) &&
+    !normalized.startsWith('ff') && !normalized.startsWith('2001:db8:');
+}
+
+function isMagaluHost(hostname) {
+  return MAGALU_ALLOWED_HOSTS.has(hostname.toLowerCase());
+}
+
+function isMagaluDomainHost(hostname) {
+  const host = hostname.toLowerCase();
+  return ['magazineluiza.com.br', 'magazinevoce.com.br', 'magalu.com.br']
+    .some((domain) => host === domain || host.endsWith(`.${domain}`)) ||
+    MAGALU_SHORT_HOSTS.has(host);
+}
+
+async function assertPublicMagaluUrl(url, resolveHost = dnsLookup) {
+  if (
+    url.protocol !== 'https:' ||
+    url.username ||
+    url.password ||
+    (url.port !== '' && url.port !== '443') ||
+    !isMagaluHost(url.hostname)
+  ) {
+    throw new Error('Magalu URL is outside the HTTPS host allowlist');
+  }
+  const addresses = isIP(url.hostname)
+    ? [{ address: url.hostname }]
+    : await resolveHost(url.hostname, { all: true, verbatim: true });
+  if (!addresses.length || addresses.some(({ address }) => !isPublicAddress(address))) {
+    throw new Error('Magalu host does not resolve to public addresses');
+  }
+}
+
+async function assertPublicMagaluImageUrl(value, pageUrl, resolveHost = dnsLookup) {
+  let imageUrl;
+  try {
+    imageUrl = new URL(value, pageUrl);
+  } catch {
+    return null;
+  }
+  const hostname = imageUrl.hostname.toLowerCase();
+  const allowedImageHost = MAGALU_IMAGE_HOSTS.has(hostname) ||
+    hostname === 'mlcdn.com.br' || hostname.endsWith('.mlcdn.com.br');
+  if (
+    imageUrl.protocol !== 'https:' ||
+    imageUrl.username ||
+    imageUrl.password ||
+    (imageUrl.port !== '' && imageUrl.port !== '443') ||
+    !allowedImageHost
+  ) return null;
+  try {
+    await assertPublicMagaluUrl(imageUrl, resolveHost);
+  } catch {
+    if (hostname === 'a-static.mlcdn.com.br' || hostname === 'mlcdn.com.br' ||
+      hostname.endsWith('.mlcdn.com.br')) {
+      const addresses = await resolveHost(hostname, { all: true, verbatim: true });
+      if (!addresses.length || addresses.some(({ address }) => !isPublicAddress(address))) return null;
+    } else {
+      return null;
+    }
+  }
+  return imageUrl.toString();
+}
 
 function isMercadoLivreProxyTarget(value) {
   try {
@@ -296,11 +400,13 @@ function isAmazonProductUrl(value) {
   } catch {
     return false;
   }
-  if (
-    url.protocol !== 'https:' ||
-    !['amazon.com.br', 'www.amazon.com.br'].includes(url.hostname.toLowerCase()) ||
-    isAmazonShortUrl(url.toString())
-  ) return false;
+  const hostname = url.hostname.toLowerCase().replace(/\.$/, '');
+  const isAmazonDomain = ['amazon.com.br', 'amazon.com'].some((domain) =>
+    hostname === domain || hostname.endsWith(`.${domain}`)
+  );
+  if (url.protocol !== 'https:' || !isAmazonDomain || isAmazonShortUrl(url.toString())) {
+    return false;
+  }
 
   return /\/(?:dp|gp\/product|gp\/aw\/d)\/[A-Z0-9]{10}(?:\/|$)/i.test(url.pathname);
 }
@@ -456,13 +562,132 @@ function getOgImage(html, pageUrl) {
   return null;
 }
 
-async function fetchShopeePage(initialUrl, signal) {
+function htmlText(value) {
+  return value
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/&nbsp;|&#160;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function magaluPrice(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(value);
+  }
+  if (typeof value !== 'string') return null;
+  const text = htmlText(value);
+  const localized = text.match(/R\$\s*[\d.]+(?:,[\d]{1,2})?/i)?.[0];
+  if (localized) return localized.replace(/\s+/g, ' ').trim();
+  if (!/^\d+(?:[.,]\d{1,2})?$/.test(text)) return null;
+  const amount = Number(text.replace(',', '.'));
+  return Number.isFinite(amount)
+    ? new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(amount)
+    : null;
+}
+
+function findMagaluJsonLdProduct(value) {
+  if (Array.isArray(value)) {
+    for (const entry of value) {
+      const product = findMagaluJsonLdProduct(entry);
+      if (product) return product;
+    }
+    return null;
+  }
+  if (!value || typeof value !== 'object') return null;
+  const record = value;
+  const typeValue = Array.isArray(record['@type']) ? record['@type'] : [record['@type']];
+  if (typeValue.some((type) => typeof type === 'string' && /(?:^|\/)Product$/i.test(type))) {
+    const offers = Array.isArray(record.offers) ? record.offers[0] : record.offers;
+    const offer = offers && typeof offers === 'object' ? offers : {};
+    const imageValue = Array.isArray(record.image) ? record.image[0] : record.image;
+    const image = typeof imageValue === 'string'
+      ? imageValue
+      : imageValue && typeof imageValue === 'object'
+        ? imageValue.url ?? imageValue.contentUrl
+        : undefined;
+    return {
+      title: typeof record.name === 'string' ? record.name : undefined,
+      price: magaluPrice(offer.price ?? offer.lowPrice ?? record.price),
+      imageUrl: typeof image === 'string' ? image : undefined
+    };
+  }
+  for (const child of Object.values(record)) {
+    const product = findMagaluJsonLdProduct(child);
+    if (product) return product;
+  }
+  return null;
+}
+
+function magaluMetaContent(html, names) {
+  for (const match of html.matchAll(/<meta\b[^>]*>/gi)) {
+    const tag = match[0];
+    const key = (getAttribute(tag, 'property') ?? getAttribute(tag, 'name') ?? '').toLowerCase();
+    if (!names.includes(key)) continue;
+    const value = getAttribute(tag, 'content');
+    if (value) return htmlText(value);
+  }
+  return undefined;
+}
+
+function extractMagaluMetadataFromHtml(html) {
+  const products = [];
+  for (const match of html.matchAll(/<script\b[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
+    try {
+      const product = findMagaluJsonLdProduct(JSON.parse((match[1] ?? '').trim()));
+      if (product) products.push(product);
+    } catch {
+      continue;
+    }
+  }
+  const structured = products[0] ?? {};
+  const heading = html.match(/<h1\b[^>]*>([\s\S]*?)<\/h1>/i)?.[1];
+  const title = htmlText(heading ?? '') ||
+    (typeof structured.title === 'string' ? htmlText(structured.title) : '') ||
+    magaluMetaContent(html, ['og:title', 'twitter:title']);
+  const visiblePriceMarkup = html.match(
+    /<(?:span|div|p)\b[^>]*(?:class|data-testid)=["'][^"']*(?:price-template__text|price-current|price__current|current-price|price-value|product-price|price-template__price)[^"']*["'][^>]*>([\s\S]*?)<\/(?:span|div|p)\s*>/i
+  )?.[1];
+  const visiblePrice = visiblePriceMarkup ? magaluPrice(visiblePriceMarkup) : null;
+  const price = visiblePrice ??
+    magaluPrice(magaluMetaContent(html, ['product:price:amount', 'og:price:amount']) ?? '') ??
+    structured.price ?? null;
+  const image = magaluMetaContent(html, [
+    'og:image:secure_url', 'og:image', 'twitter:image', 'product:image'
+  ]) ?? structured.imageUrl ??
+    html.match(/<(?:img|source)\b[^>]*(?:src|data-src|data-original)=["']([^"']+)["'][^>]*>/i)?.[1];
+  return {
+    title: title && title.length <= 500 ? title : null,
+    price: typeof price === 'string' && price.length <= 100 ? price : null,
+    imageUrl: typeof image === 'string' && image.length <= 2_048 ? image : null
+  };
+}
+
+async function validateMagaluMetadataImage(metadata, pageUrl, resolveHost) {
+  if (!metadata.imageUrl) return { ...metadata, imageUrl: null };
+  try {
+    const imageUrl = await assertPublicMagaluImageUrl(metadata.imageUrl, pageUrl, resolveHost);
+    return { ...metadata, imageUrl };
+  } catch {
+    return { ...metadata, imageUrl: null };
+  }
+}
+
+async function fetchShopeePage(initialUrl, signal, fetcher, resolveHost, magaluRequest) {
   let url = new URL(initialUrl);
   for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects += 1) {
-    if (!isAllowedShopeeUrl(url.toString())) {
+    if (magaluRequest) {
+      await assertPublicMagaluUrl(url, resolveHost);
+    } else if (!isAllowedShopeeUrl(url.toString())) {
       throw new Error('URL or redirect is outside the Shopee domain allowlist');
     }
-    const response = await fetch(url, {
+    const response = await fetcher(url, {
       redirect: 'manual',
       signal,
       headers: {
@@ -485,56 +710,97 @@ async function fetchShopeePage(initialUrl, signal) {
 
 export const config = { regions: ['gru1'] };
 
-export default async function handler(req, res) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Proxy-Secret');
+export function createProxyHandler(dependencies = {}) {
+  const fetcher = dependencies.fetch ?? ((input, init) => globalThis.fetch(input, init));
+  const resolveHost = dependencies.lookup ?? dnsLookup;
 
-  if (req.method === 'OPTIONS') return res.status(204).end();
-  if (req.method === 'POST') return handleMercadoLivreProxy(req, res);
-  if (req.method !== 'GET') {
-    res.setHeader('Allow', 'GET, POST, OPTIONS');
-    return res.status(405).json({ error: 'method not allowed' });
-  }
+  return async function handler(req, res) {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Proxy-Secret');
 
-  const rawUrl = typeof req.query?.url === 'string' ? req.query.url : '';
-  if (!rawUrl) return res.status(400).json({ error: 'missing url' });
-  if (!isAllowedShopeeUrl(rawUrl)) {
-    return res.status(400).json({
-      error: 'url must be an HTTPS Shopee, Amazon or Magalu link'
-    });
-  }
+    if (req.method === 'OPTIONS') return res.status(204).end();
+    if (req.method === 'POST') return handleMercadoLivreProxy(req, res);
+    if (req.method !== 'GET') {
+      res.setHeader('Allow', 'GET, POST, OPTIONS');
+      return res.status(405).json({ error: 'method not allowed' });
+    }
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-  try {
-    const { response, url } = await fetchShopeePage(rawUrl, controller.signal);
-    const amazonShortRequest = isAmazonShortUrl(rawUrl);
-    const magaluShortRequest = isMagaluShortUrl(rawUrl);
-    const html = amazonShortRequest
-      ? await readHtml(response, MAX_AMAZON_HTML_BYTES, true)
-      : magaluShortRequest
-        ? await readHtml(response, MAX_MAGALU_HTML_BYTES, true)
-        : await readHtml(response);
-    const extractedUrl = isShopeeShortUrl(url.toString())
-      ? extractShopeeUrlFromHtml(html)
-      : isAmazonShortUrl(url.toString())
-        ? extractAmazonProductUrlFromHtml(html)
-        : isMagaluShortUrl(url.toString())
-          ? extractMagaluProductUrlFromHtml(html)
-          : null;
-    return res.status(200).json({
-      serverRegion: process.env.VERCEL_REGION ?? 'gru1',
-      shopeeHTTP: response.status,
-      debug_url: extractedUrl ?? url.toString(),
-      debug_html_snippet: html.substring(0, 300),
-      imageUrl: getOgImage(html, url)
-    });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : 'request failed';
-    const status = error instanceof Error && error.name === 'AbortError' ? 504 : 502;
-    return res.status(status).json({ error: message });
-  } finally {
-    clearTimeout(timeout);
-  }
+    const rawUrl = typeof req.query?.url === 'string' ? req.query.url : '';
+    if (!rawUrl) return res.status(400).json({ error: 'missing url' });
+    let inputUrl;
+    try {
+      inputUrl = new URL(rawUrl);
+    } catch {
+      return res.status(400).json({ error: 'invalid url' });
+    }
+    const magaluRequest = isMagaluDomainHost(inputUrl.hostname);
+    if (!isAllowedShopeeUrl(rawUrl) ||
+      (magaluRequest && !MAGALU_ALLOWED_HOSTS.has(inputUrl.hostname.toLowerCase()))) {
+      return res.status(400).json({ error: 'unsupported Magalu host' });
+    }
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    try {
+      const { response, url } = await fetchShopeePage(
+        rawUrl, controller.signal, fetcher, resolveHost, magaluRequest
+      );
+      const amazonShortRequest = isAmazonShortUrl(rawUrl);
+      const magaluShortRequest = isMagaluShortUrl(rawUrl);
+      const html = amazonShortRequest
+        ? await readHtml(response, MAX_AMAZON_HTML_BYTES, true)
+        : magaluRequest
+          ? await readHtml(response, MAX_MAGALU_HTML_BYTES, true)
+          : await readHtml(response);
+      const extractedUrl = isShopeeShortUrl(url.toString())
+        ? extractShopeeUrlFromHtml(html)
+        : isAmazonShortUrl(url.toString())
+          ? extractAmazonProductUrlFromHtml(html)
+          : isMagaluShortUrl(url.toString())
+            ? extractMagaluProductUrlFromHtml(html)
+            : null;
+      const finalAmazonUrl = amazonShortRequest
+        ? extractedUrl ?? (isAmazonProductUrl(url.toString()) ? url.toString() : null)
+        : undefined;
+      if (amazonShortRequest && !finalAmazonUrl) {
+        return res.status(422).json({ error: 'could not extract a final Amazon product URL' });
+      }
+      const magaluProductRequest = magaluRequest && isMagaluProductUrl(url.toString());
+      const upstreamContentType = response.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase() ?? null;
+      const rawMetadata = magaluProductRequest && upstreamContentType?.includes('html')
+        ? extractMagaluMetadataFromHtml(html)
+        : null;
+      const metadata = rawMetadata
+        ? await validateMagaluMetadataImage(rawMetadata, url, resolveHost)
+        : null;
+      return res.status(200).json({
+        serverRegion: process.env.VERCEL_REGION ?? 'gru1',
+        shopeeHTTP: response.status,
+        ...(!magaluProductRequest ? {
+          debug_url: amazonShortRequest ? finalAmazonUrl : extractedUrl ?? url.toString()
+        } : {}),
+        ...(!magaluProductRequest ? { debug_html_snippet: html.substring(0, 300) } : {}),
+        imageUrl: magaluProductRequest
+          ? metadata?.imageUrl ?? null
+          : getOgImage(html, url),
+        ...(magaluProductRequest ? {
+          upstreamStatus: response.status,
+          contentType: upstreamContentType,
+          bytes: Buffer.byteLength(html),
+          metadata
+        } : {})
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'request failed';
+      const status = error instanceof Error && error.name === 'AbortError' ? 504 : 502;
+      return res.status(status).json({ error: message });
+    } finally {
+      clearTimeout(timeout);
+    }
+  };
 }
+
+const handler = createProxyHandler();
+
+export default handler;

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import handler, {
+  createProxyHandler,
   extractAmazonProductUrlFromHtml,
   extractMagaluProductUrlFromHtml,
   extractShopeeUrlFromHtml
@@ -304,6 +305,12 @@ test('extracts Amazon product URLs from og:url and canonical metadata', () => {
     ),
     'https://www.amazon.com.br/gp/product/B0ABCDEFGH'
   );
+  assert.equal(
+    extractAmazonProductUrlFromHtml(
+      '<meta property="og:url" content="https://www.amazon.com/dp/B0ABCDEFGH">'
+    ),
+    'https://www.amazon.com/dp/B0ABCDEFGH'
+  );
 });
 
 test('extracts escaped Amazon product URLs from scripts', () => {
@@ -328,6 +335,45 @@ test('rejects Amazon home pages and short links as product URLs', () => {
     extractAmazonProductUrlFromHtml('<html><body>No product link</body></html>'),
     null
   );
+  assert.equal(
+    extractAmazonProductUrlFromHtml(
+      '<meta property="og:url" content="https://www.amazon.com.br/s?k=fone">'
+    ),
+    null
+  );
+});
+
+test('Amazon short-link proxy refuses homepage and alias fallbacks as final product URLs', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(
+    '<meta property="og:url" content="https://amzn.to/3example">',
+    { status: 200, headers: { 'content-type': 'text/html' } }
+  );
+  let responseStatus;
+  let payload;
+  const res = {
+    setHeader() {},
+    status(code) {
+      responseStatus = code;
+      return this;
+    },
+    json(value) {
+      payload = value;
+      return this;
+    },
+    end() { return this; }
+  };
+
+  try {
+    await handler({
+      method: 'GET',
+      query: { url: 'https://amzlink.to/oferta' }
+    }, res);
+    assert.equal(responseStatus, 422);
+    assert.deepEqual(payload, { error: 'could not extract a final Amazon product URL' });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test('resolves Amazon short-link aliases through the proxy', async () => {
@@ -541,4 +587,96 @@ test('Magalu short-link HTML fallback preserves the proxy response shape', async
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test('Magalu product proxy normalizes fields from a 403 HTML response without returning HTML', async () => {
+  const productUrl = 'https://www.magazineluiza.com.br/p/produto/123?utm_source=tracking-secret';
+  const html = `<html><head>
+    <meta property="og:image" content="https://a-static.mlcdn.com.br/1200x1200/produto.jpg">
+  </head><body>
+    <h1>Smart TV 50 polegadas</h1>
+    <span class="price-template__text">R$ 1.899,90</span>
+  </body></html>`;
+  const proxy = createProxyHandler({
+    lookup: async () => [{ address: '93.184.216.34', family: 4 }],
+    fetch: async (input, init) => {
+      assert.equal(String(input), productUrl);
+      assert.equal(init.redirect, 'manual');
+      return new Response(html, {
+        status: 403,
+        headers: { 'content-type': 'text/html; charset=utf-8' }
+      });
+    }
+  });
+  const res = createResponseRecorder();
+  await proxy({ method: 'GET', query: { url: productUrl } }, res);
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.payload.upstreamStatus, 403);
+  assert.equal(res.payload.contentType, 'text/html');
+  assert.ok(res.payload.bytes > 0);
+  assert.deepEqual(res.payload.metadata, {
+    title: 'Smart TV 50 polegadas',
+    price: 'R$ 1.899,90',
+    imageUrl: 'https://a-static.mlcdn.com.br/1200x1200/produto.jpg'
+  });
+  assert.equal(Object.hasOwn(res.payload, 'debug_html_snippet'), false);
+  assert.doesNotMatch(JSON.stringify(res.payload), /tracking-secret|utm_source|produtos\.jpg/);
+});
+
+test('Magalu proxy accepts OneLink redirects but blocks redirects outside the exact allowlist', async () => {
+  const productUrl = 'https://www.magazineluiza.com.br/p/produto/123';
+  let fetchCalls = 0;
+  const proxy = createProxyHandler({
+    lookup: async () => [{ address: '93.184.216.34', family: 4 }],
+    fetch: async (input) => {
+      fetchCalls += 1;
+      if (String(input) === 'https://magazineluiza.onelink.me/share-code') {
+        return new Response(null, {
+          status: 302,
+          headers: { location: productUrl }
+        });
+      }
+      return new Response('<h1>Produto</h1>', {
+        status: 200,
+        headers: { 'content-type': 'text/html' }
+      });
+    }
+  });
+  const onelinkResponse = createResponseRecorder();
+  await proxy({
+    method: 'GET',
+    query: { url: 'https://magazineluiza.onelink.me/share-code' }
+  }, onelinkResponse);
+  assert.equal(onelinkResponse.statusCode, 200);
+  assert.equal(fetchCalls, 2);
+
+  fetchCalls = 0;
+  const redirectProxy = createProxyHandler({
+    lookup: async () => [{ address: '93.184.216.34', family: 4 }],
+    fetch: async () => {
+      fetchCalls += 1;
+      return new Response(null, {
+        status: 302,
+        headers: { location: 'https://outside.example/redirect?token=private' }
+      });
+    }
+  });
+  const blockedResponse = createResponseRecorder();
+  await redirectProxy({
+    method: 'GET',
+    query: { url: productUrl }
+  }, blockedResponse);
+  assert.equal(blockedResponse.statusCode, 502);
+  assert.equal(fetchCalls, 1);
+  assert.doesNotMatch(JSON.stringify(blockedResponse.payload), /outside\.example|token=private/);
+
+  fetchCalls = 0;
+  const subdomainResponse = createResponseRecorder();
+  await redirectProxy({
+    method: 'GET',
+    query: { url: 'https://evil.magazineluiza.com.br/p/produto/123' }
+  }, subdomainResponse);
+  assert.equal(subdomainResponse.statusCode, 400);
+  assert.equal(fetchCalls, 0);
 });
