@@ -27,6 +27,10 @@ function createResponseRecorder() {
       this.payload = value;
       return this;
     },
+    send(value) {
+      this.payload = value;
+      return this;
+    },
     end() {
       return this;
     }
@@ -595,7 +599,7 @@ test('Magalu product proxy normalizes fields from a 403 HTML response without re
     <meta property="og:image" content="https://a-static.mlcdn.com.br/1200x1200/produto.jpg">
   </head><body>
     <h1>Smart TV 50 polegadas</h1>
-    <span class="price-template__text">R$ 1.899,90</span>
+    <span class="price-template__text">1.899,90</span>
   </body></html>`;
   const proxy = createProxyHandler({
     lookup: async () => [{ address: '93.184.216.34', family: 4 }],
@@ -622,6 +626,34 @@ test('Magalu product proxy normalizes fields from a 403 HTML response without re
   });
   assert.equal(Object.hasOwn(res.payload, 'debug_html_snippet'), false);
   assert.doesNotMatch(JSON.stringify(res.payload), /tracking-secret|utm_source|produtos\.jpg/);
+});
+
+test('Magalu proxy normalizes priceSpecification prices without guessing arbitrary text', async () => {
+  const productUrl = 'https://www.magazineluiza.com.br/p/produto/123';
+  const html = `<script type="application/ld+json">${JSON.stringify({
+    '@type': 'Product',
+    name: 'Notebook Magalu',
+    image: 'https://a-static.mlcdn.com.br/1200x1200/notebook.jpg',
+    offers: {
+      priceSpecification: { price: '1.899,90', priceCurrency: 'BRL' }
+    }
+  })}</script>`;
+  const proxy = createProxyHandler({
+    lookup: async () => [{ address: '93.184.216.34', family: 4 }],
+    fetch: async () => new Response(html, {
+      status: 403,
+      headers: { 'content-type': 'text/html' }
+    })
+  });
+  const res = createResponseRecorder();
+  await proxy({ method: 'GET', query: { url: productUrl } }, res);
+
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(res.payload.metadata, {
+    title: 'Notebook Magalu',
+    price: 'R$ 1.899,90',
+    imageUrl: 'https://a-static.mlcdn.com.br/1200x1200/notebook.jpg'
+  });
 });
 
 test('Magalu proxy accepts OneLink redirects but blocks redirects outside the exact allowlist', async () => {
@@ -679,4 +711,80 @@ test('Magalu proxy accepts OneLink redirects but blocks redirects outside the ex
   }, subdomainResponse);
   assert.equal(subdomainResponse.statusCode, 400);
   assert.equal(fetchCalls, 0);
+});
+
+test('Magalu image proxy follows allowed CDN redirects and returns bounded image bytes', async () => {
+  const imageBytes = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+  const requests = [];
+  const proxy = createProxyHandler({
+    lookup: async () => [{ address: '93.184.216.34', family: 4 }],
+    fetch: async (input, init) => {
+      requests.push({ url: new URL(String(input)), init });
+      if (requests.length === 1) {
+        return new Response(null, {
+          status: 302,
+          headers: { location: 'https://a-static.mlcdn.com.br/1200x1200/produto.jpg?token=private' }
+        });
+      }
+      return new Response(imageBytes, {
+        status: 200,
+        headers: { 'content-type': 'image/jpeg; charset=binary' }
+      });
+    }
+  });
+  const imageUrl = 'https://wx.mlcdn.com.br/800x800/produto.jpg?sig=query-secret';
+  const res = createResponseRecorder();
+  await proxy({
+    method: 'GET',
+    query: { resource: 'magalu-image', url: imageUrl }
+  }, res);
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.headers['content-type'], 'image/jpeg');
+  assert.deepEqual(res.payload, imageBytes);
+  assert.equal(requests.length, 2);
+  assert.equal(new Headers(requests[0].init.headers).get('accept'), 'image/*');
+  assert.equal(new Headers(requests[0].init.headers).get('referer'), 'https://www.magazineluiza.com.br/');
+});
+
+test('Magalu image proxy rejects external redirects, non-image bodies, and upstream 403 safely', async () => {
+  const resolvePublic = async () => [{ address: '93.184.216.34', family: 4 }];
+  const sourceUrl = 'https://wx.mlcdn.com.br/800x800/produto.jpg?sig=query-secret';
+
+  const blockedProxy = createProxyHandler({
+    lookup: resolvePublic,
+    fetch: async () => new Response(null, {
+      status: 302,
+      headers: { location: 'https://outside.example/image?token=private' }
+    })
+  });
+  const blocked = createResponseRecorder();
+  await blockedProxy({ method: 'GET', query: { resource: 'magalu-image', url: sourceUrl } }, blocked);
+  assert.equal(blocked.statusCode, 400);
+  assert.deepEqual(blocked.payload, { error: 'redirect_rejected' });
+
+  const htmlProxy = createProxyHandler({
+    lookup: resolvePublic,
+    fetch: async () => new Response('<html>denied</html>', {
+      status: 200,
+      headers: { 'content-type': 'text/html' }
+    })
+  });
+  const html = createResponseRecorder();
+  await htmlProxy({ method: 'GET', query: { resource: 'magalu-image', url: sourceUrl } }, html);
+  assert.equal(html.statusCode, 415);
+  assert.deepEqual(html.payload, { error: 'unsupported_image' });
+
+  const deniedProxy = createProxyHandler({
+    lookup: resolvePublic,
+    fetch: async () => new Response('private response body', {
+      status: 403,
+      headers: { 'content-type': 'text/html' }
+    })
+  });
+  const denied = createResponseRecorder();
+  await deniedProxy({ method: 'GET', query: { resource: 'magalu-image', url: sourceUrl } }, denied);
+  assert.equal(denied.statusCode, 403);
+  assert.deepEqual(denied.payload, { error: 'upstream_http_403' });
+  assert.doesNotMatch(JSON.stringify([blocked.payload, html.payload, denied.payload]), /outside\.example|token=private|query-secret|private response body/);
 });

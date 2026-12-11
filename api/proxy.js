@@ -31,6 +31,7 @@ const MAX_REDIRECTS = 5;
 const MAX_HTML_BYTES = 500 * 1024;
 const MAX_AMAZON_HTML_BYTES = 1024 * 1024;
 const MAX_MAGALU_HTML_BYTES = 1024 * 1024;
+const MAX_MAGALU_IMAGE_BYTES = 8 * 1024 * 1024;
 const SHORT_HOSTS = new Set([
   'shopee.promo',
   's.shopee.com.br',
@@ -182,6 +183,79 @@ async function assertPublicMagaluImageUrl(value, pageUrl, resolveHost = dnsLooku
     }
   }
   return imageUrl.toString();
+}
+
+async function readMagaluImage(response) {
+  const contentType = response.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase();
+  if (!contentType?.startsWith('image/')) throw new Error('image_content_type_rejected');
+  const contentLength = Number(response.headers.get('content-length'));
+  if (Number.isFinite(contentLength) && contentLength > MAX_MAGALU_IMAGE_BYTES) {
+    await response.body?.cancel();
+    throw new Error('image_size_limit');
+  }
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error('image_body_missing');
+  const chunks = [];
+  let bytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > MAX_MAGALU_IMAGE_BYTES) {
+        await reader.cancel();
+        throw new Error('image_size_limit');
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return { bytes: Buffer.concat(chunks, bytes), contentType };
+}
+
+async function fetchMagaluImage(rawUrl, signal, fetcher, resolveHost) {
+  let url;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    throw new Error('image_url_invalid');
+  }
+  for (let redirect = 0; redirect <= MAX_REDIRECTS; redirect += 1) {
+    const validatedUrl = await assertPublicMagaluImageUrl(url.toString(), url, resolveHost);
+    if (!validatedUrl) throw new Error('image_host_rejected');
+    url = new URL(validatedUrl);
+    const response = await fetcher(url, {
+      redirect: 'manual',
+      signal,
+      headers: {
+        Accept: 'image/*',
+        'User-Agent': USER_AGENT,
+        Referer: 'https://www.magazineluiza.com.br/'
+      }
+    });
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get('location');
+      await response.body?.cancel();
+      if (!location || redirect === MAX_REDIRECTS) throw new Error('image_redirect_rejected');
+      let destination;
+      try {
+        destination = new URL(location, url);
+      } catch {
+        throw new Error('image_redirect_rejected');
+      }
+      const validatedDestination = await assertPublicMagaluImageUrl(destination.toString(), destination, resolveHost);
+      if (!validatedDestination) throw new Error('image_redirect_rejected');
+      url = new URL(validatedDestination);
+      continue;
+    }
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error(`image_upstream_http_${response.status}`);
+    }
+    return await readMagaluImage(response);
+  }
+  throw new Error('image_redirect_rejected');
 }
 
 function isMercadoLivreProxyTarget(value) {
@@ -579,17 +653,43 @@ function htmlText(value) {
 
 function magaluPrice(value) {
   if (typeof value === 'number' && Number.isFinite(value)) {
-    return new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(value);
+    return new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' })
+      .format(value).replace(/\u00a0/g, ' ');
   }
   if (typeof value !== 'string') return null;
   const text = htmlText(value);
-  const localized = text.match(/R\$\s*[\d.]+(?:,[\d]{1,2})?/i)?.[0];
-  if (localized) return localized.replace(/\s+/g, ' ').trim();
-  if (!/^\d+(?:[.,]\d{1,2})?$/.test(text)) return null;
-  const amount = Number(text.replace(',', '.'));
+  const match = text.match(/^(?:R\$\s*)?((?:\d{1,3}(?:\.\d{3})+|\d+)(?:,\d{1,2})?|\d+\.\d{1,2})$/i);
+  if (!match?.[1]) return null;
+  const numberText = match[1];
+  const normalized = numberText.includes(',')
+    ? numberText.replace(/\./g, '').replace(',', '.')
+    : /^\d{1,3}(?:\.\d{3})+$/.test(numberText)
+      ? numberText.replace(/\./g, '')
+      : numberText;
+  const amount = Number(normalized);
   return Number.isFinite(amount)
-    ? new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(amount)
+    ? new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' })
+      .format(amount).replace(/\u00a0/g, ' ')
     : null;
+}
+
+function magaluOfferPrice(offer) {
+  if (Array.isArray(offer)) {
+    for (const candidate of offer) {
+      const price = magaluOfferPrice(candidate);
+      if (price) return price;
+    }
+    return null;
+  }
+  if (!offer || typeof offer !== 'object') return magaluPrice(offer);
+  const specifications = Array.isArray(offer.priceSpecification)
+    ? offer.priceSpecification
+    : [offer.priceSpecification];
+  const specificationPrice = specifications
+    .filter((specification) => specification && typeof specification === 'object')
+    .map((specification) => magaluPrice(specification.price ?? specification.minPrice))
+    .find(Boolean);
+  return magaluPrice(offer.price ?? offer.lowPrice ?? offer.minPrice) ?? specificationPrice;
 }
 
 function findMagaluJsonLdProduct(value) {
@@ -604,8 +704,7 @@ function findMagaluJsonLdProduct(value) {
   const record = value;
   const typeValue = Array.isArray(record['@type']) ? record['@type'] : [record['@type']];
   if (typeValue.some((type) => typeof type === 'string' && /(?:^|\/)Product$/i.test(type))) {
-    const offers = Array.isArray(record.offers) ? record.offers[0] : record.offers;
-    const offer = offers && typeof offers === 'object' ? offers : {};
+    const offers = record.offers;
     const imageValue = Array.isArray(record.image) ? record.image[0] : record.image;
     const image = typeof imageValue === 'string'
       ? imageValue
@@ -614,7 +713,7 @@ function findMagaluJsonLdProduct(value) {
         : undefined;
     return {
       title: typeof record.name === 'string' ? record.name : undefined,
-      price: magaluPrice(offer.price ?? offer.lowPrice ?? record.price),
+      price: magaluOfferPrice(offers) ?? magaluPrice(record.price),
       imageUrl: typeof image === 'string' ? image : undefined
     };
   }
@@ -628,7 +727,8 @@ function findMagaluJsonLdProduct(value) {
 function magaluMetaContent(html, names) {
   for (const match of html.matchAll(/<meta\b[^>]*>/gi)) {
     const tag = match[0];
-    const key = (getAttribute(tag, 'property') ?? getAttribute(tag, 'name') ?? '').toLowerCase();
+    const key = (getAttribute(tag, 'property') ?? getAttribute(tag, 'name') ??
+      getAttribute(tag, 'itemprop') ?? '').toLowerCase();
     if (!names.includes(key)) continue;
     const value = getAttribute(tag, 'content');
     if (value) return htmlText(value);
@@ -652,7 +752,7 @@ function extractMagaluMetadataFromHtml(html) {
     (typeof structured.title === 'string' ? htmlText(structured.title) : '') ||
     magaluMetaContent(html, ['og:title', 'twitter:title']);
   const visiblePriceMarkup = html.match(
-    /<(?:span|div|p)\b[^>]*(?:class|data-testid)=["'][^"']*(?:price-template__text|price-current|price__current|current-price|price-value|product-price|price-template__price)[^"']*["'][^>]*>([\s\S]*?)<\/(?:span|div|p)\s*>/i
+    /<(?:span|div|p)\b[^>]*(?:class|data-testid)=["'][^"']*(?:price-template__text|price-current|price__current|current-price|price-value|price__value|price-current-value|product-price|price-template__price)[^"']*["'][^>]*>([\s\S]*?)<\/(?:span|div|p)\s*>/i
   )?.[1];
   const visiblePrice = visiblePriceMarkup ? magaluPrice(visiblePriceMarkup) : null;
   const price = visiblePrice ??
@@ -724,6 +824,51 @@ export function createProxyHandler(dependencies = {}) {
     if (req.method !== 'GET') {
       res.setHeader('Allow', 'GET, POST, OPTIONS');
       return res.status(405).json({ error: 'method not allowed' });
+    }
+
+    if (req.query?.resource === 'magalu-image') {
+      const imageUrl = typeof req.query?.url === 'string' ? req.query.url : '';
+      if (!imageUrl) return res.status(400).json({ error: 'missing image url' });
+      try {
+        const image = await fetchMagaluImage(
+          imageUrl,
+          AbortSignal.timeout(8_000),
+          fetcher,
+          resolveHost
+        );
+        res.setHeader('Content-Type', image.contentType);
+        res.setHeader('Cache-Control', 'no-store');
+        return res.status(200).send(image.bytes);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : '';
+        const upstreamStatus = message.match(/^image_upstream_http_(\d{3})$/)?.[1];
+        const status = error instanceof Error && error.name === 'TimeoutError'
+          ? 504
+          : upstreamStatus
+            ? Number(upstreamStatus)
+            : message === 'image_size_limit'
+              ? 413
+              : message === 'image_content_type_rejected'
+                ? 415
+                : message === 'image_url_invalid' || message === 'image_host_rejected' ||
+                    message === 'image_redirect_rejected'
+                  ? 400
+                  : 502;
+        const reason = error instanceof Error && error.name === 'TimeoutError'
+          ? 'timeout'
+          : message === 'image_size_limit'
+            ? 'size_limit'
+            : message === 'image_content_type_rejected'
+              ? 'unsupported_image'
+              : message === 'image_redirect_rejected'
+                ? 'redirect_rejected'
+                : message === 'image_host_rejected' || message === 'image_url_invalid'
+                  ? 'host_rejected'
+                  : upstreamStatus
+                    ? `upstream_http_${upstreamStatus}`
+                    : 'image_proxy_failed';
+        return res.status(status).json({ error: reason });
+      }
     }
 
     const rawUrl = typeof req.query?.url === 'string' ? req.query.url : '';
