@@ -711,9 +711,20 @@ function findMagaluJsonLdProduct(value) {
       : imageValue && typeof imageValue === 'object'
         ? imageValue.url ?? imageValue.contentUrl
         : undefined;
+    const oldPriceCandidate = Array.isArray(offers)
+      ? offers.map((offer) => offer && typeof offer === 'object'
+        ? offer.originalPrice ?? offer.oldPrice ?? offer.listPrice ?? offer.priceSpecification?.highPrice
+        : undefined)
+      : offers && typeof offers === 'object'
+        ? offers.originalPrice ?? offers.oldPrice ?? offers.listPrice ?? offers.priceSpecification?.highPrice
+        : undefined;
+    const oldPrice = magaluPrice(Array.isArray(oldPriceCandidate)
+      ? oldPriceCandidate.find((candidate) => magaluPrice(candidate))
+      : oldPriceCandidate) ?? magaluPrice(record.originalPrice ?? record.oldPrice);
     return {
       title: typeof record.name === 'string' ? record.name : undefined,
       price: magaluOfferPrice(offers) ?? magaluPrice(record.price),
+      oldPrice,
       imageUrl: typeof image === 'string' ? image : undefined
     };
   }
@@ -754,6 +765,10 @@ function extractMagaluMetadataFromHtml(html) {
   const visiblePriceMarkup = html.match(
     /<(?:span|div|p)\b[^>]*(?:class|data-testid)=["'][^"']*(?:price-template__text|price-current|price__current|current-price|price-value|price__value|price-current-value|product-price|price-template__price)[^"']*["'][^>]*>([\s\S]*?)<\/(?:span|div|p)\s*>/i
   )?.[1];
+  const visibleOldPriceMarkup = html.match(
+    /<(?:s|del|span|div|p)\b[^>]*(?:class|data-testid)=["'][^"']*(?:price-template__from|price-original|price-old|previous-price|old-price)[^"']*["'][^>]*>([\s\S]*?)<\/(?:s|del|span|div|p)\s*>/i
+  )?.[1];
+  const visibleOldPrice = visibleOldPriceMarkup ? magaluPrice(visibleOldPriceMarkup) : null;
   const visiblePrice = visiblePriceMarkup ? magaluPrice(visiblePriceMarkup) : null;
   const price = visiblePrice ??
     magaluPrice(magaluMetaContent(html, ['product:price:amount', 'og:price:amount']) ?? '') ??
@@ -762,9 +777,11 @@ function extractMagaluMetadataFromHtml(html) {
     'og:image:secure_url', 'og:image', 'twitter:image', 'product:image'
   ]) ?? structured.imageUrl ??
     html.match(/<(?:img|source)\b[^>]*(?:src|data-src|data-original)=["']([^"']+)["'][^>]*>/i)?.[1];
+  const oldPrice = visibleOldPrice ?? structured.oldPrice ?? null;
   return {
     title: title && title.length <= 500 ? title : null,
     price: typeof price === 'string' && price.length <= 100 ? price : null,
+    oldPrice: typeof oldPrice === 'string' && oldPrice.length <= 100 ? oldPrice : null,
     imageUrl: typeof image === 'string' && image.length <= 2_048 ? image : null
   };
 }

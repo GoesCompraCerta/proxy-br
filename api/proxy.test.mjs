@@ -622,6 +622,7 @@ test('Magalu product proxy normalizes fields from a 403 HTML response without re
   assert.deepEqual(res.payload.metadata, {
     title: 'Smart TV 50 polegadas',
     price: 'R$ 1.899,90',
+    oldPrice: null,
     imageUrl: 'https://a-static.mlcdn.com.br/1200x1200/produto.jpg'
   });
   assert.equal(Object.hasOwn(res.payload, 'debug_html_snippet'), false);
@@ -635,7 +636,7 @@ test('Magalu proxy normalizes priceSpecification prices without guessing arbitra
     name: 'Notebook Magalu',
     image: 'https://a-static.mlcdn.com.br/1200x1200/notebook.jpg',
     offers: {
-      priceSpecification: { price: '1.899,90', priceCurrency: 'BRL' }
+      priceSpecification: { price: '1.899,90', highPrice: '2.499,90', priceCurrency: 'BRL' }
     }
   })}</script>`;
   const proxy = createProxyHandler({
@@ -652,6 +653,7 @@ test('Magalu proxy normalizes priceSpecification prices without guessing arbitra
   assert.deepEqual(res.payload.metadata, {
     title: 'Notebook Magalu',
     price: 'R$ 1.899,90',
+    oldPrice: 'R$ 2.499,90',
     imageUrl: 'https://a-static.mlcdn.com.br/1200x1200/notebook.jpg'
   });
 });
