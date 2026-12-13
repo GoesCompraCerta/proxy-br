@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import handler, {
+  createShopeeDiagnosticFingerprint,
   createProxyHandler,
   extractAmazonProductUrlFromHtml,
   extractMagaluProductUrlFromHtml,
-  extractShopeeUrlFromHtml
+  extractShopeeUrlFromHtml,
+  maskShopeeDiagnosticUrl,
+  sanitizeShopeeDiagnosticMessage
 } from './proxy.js';
 
 const productUrl =
@@ -48,6 +51,84 @@ async function withProxySecret(value, run) {
     else process.env.PROXY_SECRET = previous;
   }
 }
+
+test('Proxy BR diagnostic helpers match the app HMAC vector and redact IDs and URLs', async () => {
+  await withProxySecret('diag-test-secret', async () => {
+    assert.equal(
+      createShopeeDiagnosticFingerprint('123456789', '987654321'),
+      'hmac-sha256:v1:ba05374bf4775668'
+    );
+    assert.equal(
+      maskShopeeDiagnosticUrl('https://shopee.com.br/opaanlp/123456789/987654321?token=private'),
+      'shopee.com.br/opaanlp/:id/:id'
+    );
+    assert.equal(
+      sanitizeShopeeDiagnosticMessage('HTTP 403 https://shopee.com.br/item/123456789?token=private shopId=123456789 itemId=987654321 token=private user@example.com'),
+      'http_403'
+    );
+  });
+  await withProxySecret(undefined, async () => {
+    assert.equal(createShopeeDiagnosticFingerprint('123456789', '987654321'), undefined);
+  });
+});
+
+test('Shopee exact-item 403 logs safe upstream details and preserves the HTTP response envelope', async () => {
+  const shopId = '123456789';
+  const itemId = '987654321';
+  const upstreamBody = JSON.stringify({
+    error: {
+      code: 'ACCESS_BLOCKED',
+      message: 'Blocked itemId=987654321 at https://shopee.com.br/item/123456789?token=hidden user@example.com'
+    }
+  });
+  const originalWarn = console.warn;
+  const previousSecret = process.env.PROXY_SECRET;
+  const warnings = [];
+  process.env.PROXY_SECRET = 'diag-test-secret';
+  console.warn = (...args) => { warnings.push(args); };
+  const proxy = createProxyHandler({
+    lookup: async () => [{ address: '93.184.216.34', family: 4 }],
+    fetch: async () => new Response(upstreamBody, {
+      status: 403,
+      headers: { 'content-type': 'application/json; charset=utf-8' }
+    })
+  });
+  const res = createResponseRecorder();
+  try {
+    await proxy({
+      method: 'GET',
+      query: { resource: 'shopee-item', shopid: shopId, itemid: itemId }
+    }, res);
+
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.payload.status, 403);
+    assert.equal(res.payload.contentType, 'application/json; charset=utf-8');
+    assert.equal(res.payload.body, upstreamBody);
+    const diagnostic = warnings.find(([message]) =>
+      message === '[proxy-br] Shopee exact-item upstream response'
+    );
+    assert.ok(diagnostic);
+    assert.deepEqual(diagnostic[1], {
+      stage: 'exactItem',
+      upstreamStatus: 403,
+      contentType: 'application/json',
+      upstreamUrl: 'shopee.com.br/api/v4/item/get',
+      idFingerprint: 'hmac-sha256:v1:ba05374bf4775668',
+      bodyType: 'json',
+      responseKeys: ['error'],
+      errors: [{
+        code: 'ACCESS_BLOCKED',
+        message: 'access_denied'
+      }]
+    });
+    const diagnosticText = JSON.stringify(diagnostic);
+    assert.doesNotMatch(diagnosticText, /987654321|123456789|token=hidden|user@example\.com/);
+  } finally {
+    console.warn = originalWarn;
+    if (previousSecret === undefined) delete process.env.PROXY_SECRET;
+    else process.env.PROXY_SECRET = previousSecret;
+  }
+});
 
 test('Shopee API route accepts and forwards the exact authenticated relay contract', async () => {
   const apiUrl = 'https://open-api.affiliate.shopee.com.br/graphql';

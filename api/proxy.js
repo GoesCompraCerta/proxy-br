@@ -1,6 +1,6 @@
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
-import { timingSafeEqual } from 'node:crypto';
+import { createHmac, timingSafeEqual } from 'node:crypto';
 
 const ALLOWED_HOSTS = [
   'shopee.com.br',
@@ -425,6 +425,88 @@ function matchesProxySecret(expected, supplied) {
   const suppliedBuffer = Buffer.from(supplied);
   return expectedBuffer.length === suppliedBuffer.length &&
     timingSafeEqual(expectedBuffer, suppliedBuffer);
+}
+
+export function createShopeeDiagnosticFingerprint(shopId, itemId) {
+  const secret = process.env.PROXY_SECRET?.trim();
+  if (!secret) return undefined;
+  const digest = createHmac('sha256', secret)
+    .update(`v1:${shopId}:${itemId}`, 'utf8')
+    .digest('hex')
+    .slice(0, 16);
+  return `hmac-sha256:v1:${digest}`;
+}
+
+export function maskShopeeDiagnosticUrl(rawUrl) {
+  try {
+    const url = new URL(rawUrl);
+    const publicSegments = new Set(['product', 'opaanlp', 'api', 'v4', 'item', 'get', 'graphql']);
+    const pathname = url.pathname.split('/').map((segment) => {
+      if (!segment) return '';
+      if (/^\d+$/.test(segment)) return ':id';
+      return publicSegments.has(segment.toLowerCase()) ? segment.toLowerCase() : ':segment';
+    }).join('/');
+    return `${url.hostname.toLowerCase()}${pathname.startsWith('/') ? pathname : `/${pathname}`}`;
+  } catch {
+    return '[invalid-url]';
+  }
+}
+
+export function sanitizeShopeeDiagnosticMessage(value) {
+  if (typeof value !== 'string') return '';
+  if (/captcha|challenge|verification|verify you are human|robot check/i.test(value)) return 'challenge_required';
+  if (/forbidden|access denied|blocked/i.test(value)) return 'access_denied';
+  if (/unauthori[sz]ed|credential|signature/i.test(value)) return 'authentication_error';
+  if (/rate.?limit|too many requests/i.test(value)) return 'rate_limited';
+  if (/not found|does not exist/i.test(value)) return 'not_found';
+  if (/invalid|malformed|unsupported/i.test(value)) return 'invalid_request';
+  const status = value.match(/\bHTTP\s*(\d{3})\b/i)?.[1];
+  return status ? `http_${status}` : 'upstream_error';
+}
+
+function sanitizeShopeeDiagnosticCode(value) {
+  if (typeof value !== 'string' && typeof value !== 'number') return undefined;
+  const code = String(value);
+  if (/forbidden|access.?denied|permission.?denied|blocked/i.test(code)) return 'ACCESS_BLOCKED';
+  if (/unauthori[sz]ed|credential|signature/i.test(code)) return 'AUTH_FAILURE';
+  if (/rate.?limit/i.test(code)) return 'RATE_LIMITED';
+  if (/not.?found/i.test(code)) return 'NOT_FOUND';
+  if (/invalid|malformed|unsupported/i.test(code)) return 'INVALID_REQUEST';
+  return 'UPSTREAM_ERROR';
+}
+
+function safeShopeeDiagnosticKeys(value, limit = 16) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return [];
+  return Object.keys(value).slice(0, limit).map((key) =>
+    /^[A-Za-z][A-Za-z\d_]{0,40}$/.test(key) ? key : '[key]'
+  );
+}
+
+function safeShopeeErrorDetails(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return [];
+  const candidates = [];
+  if (Array.isArray(value.errors)) candidates.push(...value.errors);
+  if (value.error !== undefined) candidates.push(value.error);
+  if (value.message !== undefined || value.code !== undefined) candidates.push(value);
+  if (value.data && typeof value.data === 'object' && !Array.isArray(value.data)) {
+    if (value.data.error !== undefined) candidates.push(value.data.error);
+    if (value.data.message !== undefined || value.data.code !== undefined) candidates.push(value.data);
+    if (Array.isArray(value.data.errors)) candidates.push(...value.data.errors);
+  }
+  return candidates.slice(0, 4).flatMap((candidate) => {
+    if (typeof candidate === 'string') {
+      return [{ message: sanitizeShopeeDiagnosticMessage(candidate) }];
+    }
+    if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) return [];
+    const code = sanitizeShopeeDiagnosticCode(candidate.code ?? candidate.errorCode ?? candidate.error_code);
+    const message = candidate.message ?? candidate.msg ?? candidate.error_description;
+    return [{
+      ...(code ? { code } : {}),
+      ...(typeof message === 'string'
+        ? { message: sanitizeShopeeDiagnosticMessage(message) }
+        : {})
+    }];
+  });
 }
 
 function parseMercadoLivreProxyBody(body) {
@@ -1104,10 +1186,36 @@ export function createProxyHandler(dependencies = {}) {
             'User-Agent': USER_AGENT
           }
         });
+        const upstreamContentType = upstream.headers.get('content-type');
+        const upstreamBody = await readHtml(upstream, 128 * 1024);
+        let upstreamPayload;
+        try {
+          upstreamPayload = JSON.parse(upstreamBody);
+        } catch {
+          upstreamPayload = undefined;
+        }
+        const upstreamErrors = safeShopeeErrorDetails(upstreamPayload);
+        if (!upstream.ok || upstreamErrors.length > 0) {
+          console.warn('[proxy-br] Shopee exact-item upstream response', {
+            stage: 'exactItem',
+            upstreamStatus: upstream.status,
+            contentType: upstreamContentType?.split(';', 1)[0]?.trim().toLowerCase() ?? null,
+            upstreamUrl: maskShopeeDiagnosticUrl(itemUrl.toString()),
+            ...(createShopeeDiagnosticFingerprint(shopId, itemId)
+              ? { idFingerprint: createShopeeDiagnosticFingerprint(shopId, itemId) }
+              : {}),
+            bodyType: upstreamPayload === undefined ? 'non_json' : 'json',
+            responseKeys: safeShopeeDiagnosticKeys(upstreamPayload),
+            errors: upstreamErrors,
+            ...(!upstream.ok && upstreamErrors.length === 0
+              ? { blockReason: 'upstream_http_error_without_structured_message' }
+              : {})
+          });
+        }
         return res.status(200).json({
           status: upstream.status,
-          contentType: upstream.headers.get('content-type'),
-          body: await readHtml(upstream, 128 * 1024)
+          contentType: upstreamContentType,
+          body: upstreamBody
         });
       } catch (error) {
         const status = error instanceof Error && error.name === 'AbortError' ? 504 : 502;
