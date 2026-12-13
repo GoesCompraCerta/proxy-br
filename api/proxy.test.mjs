@@ -977,6 +977,33 @@ test('Shopee page proxy resolves short-page metadata destinations and returns pr
   assert.deepEqual(requests, [shortUrl, productUrl]);
 });
 
+test('Shopee page proxy preserves JSON product payloads for metadata extraction', async () => {
+  const productUrl = 'https://shopee.com.br/opaanlp/123/456';
+  const productPayload = JSON.stringify({
+    product: {
+      name: 'Produto Shopee em JSON',
+      price: 11990000,
+      images: ['product-image-hash-1', 'product-image-hash-2']
+    }
+  });
+  const proxy = createProxyHandler({
+    fetch: async () => new Response(productPayload, {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    })
+  });
+  const res = createResponseRecorder();
+  await proxy({
+    method: 'GET',
+    query: { resource: 'shopee-page', url: productUrl }
+  }, res);
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.payload.finalUrl, productUrl);
+  assert.equal(res.payload.contentType, 'application/json');
+  assert.equal(res.payload.html, productPayload);
+});
+
 test('Shopee image proxy returns image bytes and rejects non-image or external redirects', async () => {
   const imageUrl = 'https://down-br.img.susercontent.com/file/product-hash';
   const imageBytes = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);

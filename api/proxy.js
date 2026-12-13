@@ -1174,7 +1174,7 @@ export function createProxyHandler(dependencies = {}) {
           status: pageResponse.status,
           finalUrl: pageUrl.toString(),
           contentType,
-          html: contentType?.includes('html') ? pageHtml : ''
+          html: contentType?.includes('html') || contentType?.includes('json') ? pageHtml : ''
         });
       }
       const extractedUrl = isShopeeShortUrl(url.toString())
