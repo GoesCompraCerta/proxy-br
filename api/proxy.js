@@ -32,6 +32,9 @@ const MAX_HTML_BYTES = 500 * 1024;
 const MAX_AMAZON_HTML_BYTES = 1024 * 1024;
 const MAX_MAGALU_HTML_BYTES = 1024 * 1024;
 const MAX_MAGALU_IMAGE_BYTES = 8 * 1024 * 1024;
+const MAX_SHOPEE_IMAGE_BYTES = 10 * 1024 * 1024;
+const SHOPEE_AFFILIATE_API = 'https://open-api.affiliate.shopee.com.br/graphql';
+const SHOPEE_IMAGE_HOSTS = new Set(['down-br.img.susercontent.com']);
 const SHORT_HOSTS = new Set([
   'shopee.promo',
   's.shopee.com.br',
@@ -183,6 +186,148 @@ async function assertPublicMagaluImageUrl(value, pageUrl, resolveHost = dnsLooku
     }
   }
   return imageUrl.toString();
+}
+
+async function assertPublicShopeeUrl(url, resolveHost = dnsLookup) {
+  const hostname = url.hostname.toLowerCase();
+  const allowed = SHOPEE_IMAGE_HOSTS.has(hostname) ||
+    ['shopee.com.br', 'shopee.com', 'susercontent.com'].some((domain) =>
+      hostname === domain || hostname.endsWith(`.${domain}`)
+    );
+  if (
+    url.protocol !== 'https:' || url.username || url.password ||
+    (url.port !== '' && url.port !== '443') || !allowed
+  ) throw new Error('Shopee URL is outside the HTTPS host allowlist');
+  const addresses = isIP(hostname)
+    ? [{ address: hostname }]
+    : await resolveHost(hostname, { all: true, verbatim: true });
+  if (!addresses.length || addresses.some(({ address }) => !isPublicAddress(address))) {
+    throw new Error('Shopee host does not resolve to public addresses');
+  }
+}
+
+async function readShopeeImage(response) {
+  const contentType = response.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase();
+  if (!contentType?.startsWith('image/')) throw new Error('image_content_type_rejected');
+  const contentLength = Number(response.headers.get('content-length'));
+  if (Number.isFinite(contentLength) && contentLength > MAX_SHOPEE_IMAGE_BYTES) {
+    await response.body?.cancel();
+    throw new Error('image_size_limit');
+  }
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error('image_body_missing');
+  const chunks = [];
+  let bytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > MAX_SHOPEE_IMAGE_BYTES) {
+        await reader.cancel();
+        throw new Error('image_size_limit');
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  if (bytes === 0) throw new Error('image_body_missing');
+  return { bytes: Buffer.concat(chunks, bytes), contentType };
+}
+
+async function fetchShopeeImage(rawUrl, signal, fetcher, resolveHost) {
+  let url;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    throw new Error('image_url_invalid');
+  }
+  for (let redirect = 0; redirect <= MAX_REDIRECTS; redirect += 1) {
+    try {
+      await assertPublicShopeeUrl(url, resolveHost);
+    } catch {
+      throw new Error(redirect === 0 ? 'image_host_rejected' : 'image_redirect_rejected');
+    }
+    const response = await fetcher(url, {
+      redirect: 'manual',
+      signal,
+      headers: { Accept: 'image/*', Referer: 'https://shopee.com.br/' }
+    });
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get('location');
+      await response.body?.cancel();
+      if (!location || redirect === MAX_REDIRECTS) throw new Error('image_redirect_rejected');
+      try {
+        url = new URL(location, url);
+        await assertPublicShopeeUrl(url, resolveHost);
+      } catch {
+        throw new Error('image_redirect_rejected');
+      }
+      continue;
+    }
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error(`image_upstream_http_${response.status}`);
+    }
+    return await readShopeeImage(response);
+  }
+  throw new Error('image_redirect_rejected');
+}
+
+async function handleShopeeApiProxy(req, res, fetcher) {
+  const expectedSecret = process.env.PROXY_SECRET;
+  if (!expectedSecret) {
+    return res.status(503).json({ error: 'proxy authentication is not configured' });
+  }
+  if (!matchesProxySecret(expectedSecret, req.headers?.['x-proxy-secret'])) {
+    return res.status(401).json({ error: 'unauthorized' });
+  }
+
+  const payload = parseMercadoLivreProxyBody(req.body);
+  if (
+    !payload || typeof payload !== 'object' || Array.isArray(payload) ||
+    payload.resource !== 'shopee-api' || payload.url !== SHOPEE_AFFILIATE_API ||
+    typeof payload.body !== 'string' || payload.body.length > 32_000 ||
+    typeof payload.authorization !== 'string' ||
+    !/^SHA256 Credential=[^,\s]+, Timestamp=\d+, Signature=[a-f\d]{64}$/i.test(payload.authorization)
+  ) return res.status(400).json({ error: 'invalid Shopee API proxy request' });
+
+  let query;
+  try {
+    query = JSON.parse(payload.body)?.query;
+  } catch {
+    query = undefined;
+  }
+  if (typeof query !== 'string' ||
+    !/^\s*(?:mutation\s*\{\s*generateShortLink\(|query\s*\{\s*productOfferV2\()/i.test(query)) {
+    return res.status(400).json({ error: 'unsupported Shopee API operation' });
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    const upstream = await fetcher(SHOPEE_AFFILIATE_API, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        Authorization: payload.authorization
+      },
+      body: payload.body,
+      redirect: 'error',
+      signal: controller.signal
+    });
+    return res.status(200).json({
+      status: upstream.status,
+      contentType: upstream.headers.get('content-type'),
+      body: await upstream.text()
+    });
+  } catch {
+    return res.status(502).json({ error: 'Shopee API upstream request failed' });
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 async function readMagaluImage(response) {
@@ -837,7 +982,11 @@ export function createProxyHandler(dependencies = {}) {
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Proxy-Secret');
 
     if (req.method === 'OPTIONS') return res.status(204).end();
-    if (req.method === 'POST') return handleMercadoLivreProxy(req, res);
+    if (req.method === 'POST') {
+      const payload = parseMercadoLivreProxyBody(req.body);
+      if (payload?.resource === 'shopee-api') return handleShopeeApiProxy(req, res, fetcher);
+      return handleMercadoLivreProxy(req, res);
+    }
     if (req.method !== 'GET') {
       res.setHeader('Allow', 'GET, POST, OPTIONS');
       return res.status(405).json({ error: 'method not allowed' });
@@ -888,6 +1037,86 @@ export function createProxyHandler(dependencies = {}) {
       }
     }
 
+    if (req.query?.resource === 'shopee-image') {
+      const imageUrl = typeof req.query?.url === 'string' ? req.query.url : '';
+      if (!imageUrl) return res.status(400).json({ error: 'missing image url' });
+      try {
+        const image = await fetchShopeeImage(
+          imageUrl,
+          AbortSignal.timeout(8_000),
+          fetcher,
+          resolveHost
+        );
+        res.setHeader('Content-Type', image.contentType);
+        res.setHeader('Cache-Control', 'no-store');
+        return res.status(200).send(image.bytes);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : '';
+        const upstreamStatus = message.match(/^image_upstream_http_(\d{3})$/)?.[1];
+        const status = error instanceof Error && error.name === 'TimeoutError'
+          ? 504
+          : upstreamStatus
+            ? Number(upstreamStatus)
+            : message === 'image_size_limit'
+              ? 413
+              : message === 'image_content_type_rejected'
+                ? 415
+                : message === 'image_url_invalid' || message === 'image_host_rejected' ||
+                    message === 'image_redirect_rejected'
+                  ? 400
+                  : 502;
+        const reason = error instanceof Error && error.name === 'TimeoutError'
+          ? 'timeout'
+          : message === 'image_size_limit'
+            ? 'size_limit'
+            : message === 'image_content_type_rejected'
+              ? 'unsupported_image'
+              : message === 'image_redirect_rejected'
+                ? 'redirect_rejected'
+                : message === 'image_host_rejected' || message === 'image_url_invalid'
+                  ? 'host_rejected'
+                  : upstreamStatus
+                    ? `upstream_http_${upstreamStatus}`
+                    : 'image_proxy_failed';
+        return res.status(status).json({ error: reason });
+      }
+    }
+
+    if (req.query?.resource === 'shopee-item') {
+      const shopId = typeof req.query?.shopid === 'string' ? req.query.shopid : '';
+      const itemId = typeof req.query?.itemid === 'string' ? req.query.itemid : '';
+      if (!/^\d{1,20}$/.test(shopId) || !/^\d{1,20}$/.test(itemId)) {
+        return res.status(400).json({ error: 'invalid Shopee item identifiers' });
+      }
+      const itemUrl = new URL('https://shopee.com.br/api/v4/item/get');
+      itemUrl.searchParams.set('shopid', shopId);
+      itemUrl.searchParams.set('itemid', itemId);
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+      try {
+        await assertPublicShopeeUrl(itemUrl, resolveHost);
+        const upstream = await fetcher(itemUrl, {
+          redirect: 'error',
+          signal: controller.signal,
+          headers: {
+            Accept: 'application/json',
+            Referer: 'https://shopee.com.br/',
+            'User-Agent': USER_AGENT
+          }
+        });
+        return res.status(200).json({
+          status: upstream.status,
+          contentType: upstream.headers.get('content-type'),
+          body: await readHtml(upstream, 128 * 1024)
+        });
+      } catch (error) {
+        const status = error instanceof Error && error.name === 'AbortError' ? 504 : 502;
+        return res.status(status).json({ error: 'Shopee item upstream request failed' });
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
+
     const rawUrl = typeof req.query?.url === 'string' ? req.query.url : '';
     if (!rawUrl) return res.status(400).json({ error: 'missing url' });
     let inputUrl;
@@ -915,6 +1144,39 @@ export function createProxyHandler(dependencies = {}) {
         : magaluRequest
           ? await readHtml(response, MAX_MAGALU_HTML_BYTES, true)
           : await readHtml(response);
+      if (req.query?.resource === 'shopee-page') {
+        const isShopeeHost = (hostname) => {
+          const host = hostname.toLowerCase();
+          return host === 'shopee.promo' || host === 'shopee.ee' ||
+            host === 'shp.ee' || host === 'sho.pe' ||
+            host === 'shopee.com.br' || host.endsWith('.shopee.com.br') ||
+            host === 'shopee.com' || host.endsWith('.shopee.com');
+        };
+        if (!isShopeeHost(url.hostname) || magaluRequest) {
+          return res.status(400).json({ error: 'unsupported Shopee page host' });
+        }
+        let pageResponse = response;
+        let pageUrl = url;
+        let pageHtml = html;
+        if (isShopeeShortUrl(pageUrl.toString())) {
+          const extractedUrl = extractShopeeUrlFromHtml(pageHtml);
+          if (extractedUrl && extractedUrl !== pageUrl.toString()) {
+            const productPage = await fetchShopeePage(
+              extractedUrl, controller.signal, fetcher, resolveHost, false
+            );
+            pageResponse = productPage.response;
+            pageUrl = productPage.url;
+            pageHtml = await readHtml(pageResponse);
+          }
+        }
+        const contentType = pageResponse.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase() ?? null;
+        return res.status(200).json({
+          status: pageResponse.status,
+          finalUrl: pageUrl.toString(),
+          contentType,
+          html: contentType?.includes('html') ? pageHtml : ''
+        });
+      }
       const extractedUrl = isShopeeShortUrl(url.toString())
         ? extractShopeeUrlFromHtml(html)
         : isAmazonShortUrl(url.toString())

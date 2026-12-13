@@ -49,6 +49,50 @@ async function withProxySecret(value, run) {
   }
 }
 
+test('Shopee API route accepts and forwards the exact authenticated relay contract', async () => {
+  const apiUrl = 'https://open-api.affiliate.shopee.com.br/graphql';
+  const authorization = `SHA256 Credential=tenant-app, Timestamp=1797150000, Signature=${'a'.repeat(64)}`;
+  const requests = [];
+  const shopeeProxy = createProxyHandler({
+    fetch: async (input, init) => {
+      requests.push({ url: String(input), init });
+      return Response.json({ data: { ok: true } });
+    }
+  });
+
+  await withProxySecret('shared-proxy-secret', async () => {
+    for (const query of [
+      'mutation { generateShortLink(input: { originUrl: "https://shopee.com.br/product/123/456" }) { shortLink } }',
+      'query { productOfferV2(keyword: "456", sortType: 2, page: 1, limit: 20) { nodes { itemId } } }'
+    ]) {
+      const body = JSON.stringify({ query });
+      const res = createResponseRecorder();
+      await shopeeProxy({
+        method: 'POST',
+        headers: { 'x-proxy-secret': 'shared-proxy-secret' },
+        body: { resource: 'shopee-api', url: apiUrl, body, authorization }
+      }, res);
+
+      assert.equal(res.statusCode, 200);
+      assert.equal(res.payload.status, 200);
+      assert.equal(res.payload.body, '{"data":{"ok":true}}');
+    }
+  });
+
+  assert.equal(requests.length, 2);
+  for (const request of requests) {
+    assert.equal(request.url, apiUrl);
+    assert.equal(request.init.method, 'POST');
+    const headers = new Headers(request.init.headers);
+    assert.equal(headers.get('content-type'), 'application/json');
+    assert.equal(headers.get('authorization'), authorization);
+    assert.equal(new Headers(request.init.headers).get('x-proxy-secret'), null);
+  }
+  assert.deepEqual(JSON.parse(String(requests[0].init.body)), {
+    query: 'mutation { generateShortLink(input: { originUrl: "https://shopee.com.br/product/123/456" }) { shortLink } }'
+  });
+});
+
 test('authenticated Mercado Livre proxy rejects missing or invalid shared secret', async () => {
   const originalFetch = globalThis.fetch;
   let fetchCalls = 0;
@@ -789,4 +833,182 @@ test('Magalu image proxy rejects external redirects, non-image bodies, and upstr
   assert.equal(denied.statusCode, 403);
   assert.deepEqual(denied.payload, { error: 'upstream_http_403' });
   assert.doesNotMatch(JSON.stringify([blocked.payload, html.payload, denied.payload]), /outside\.example|token=private|query-secret|private response body/);
+});
+
+test('Shopee API proxy rejects requests without the shared Proxy BR secret', async () => {
+  const originalFetch = globalThis.fetch;
+  let fetchCalls = 0;
+  globalThis.fetch = async () => {
+    fetchCalls += 1;
+    return new Response('unexpected');
+  };
+  try {
+    await withProxySecret(undefined, async () => {
+      const unconfigured = createResponseRecorder();
+      await handler({
+        method: 'POST',
+        headers: { 'x-proxy-secret': 'anything' },
+        body: { resource: 'shopee-api' }
+      }, unconfigured);
+      assert.equal(unconfigured.statusCode, 503);
+    });
+    await withProxySecret('expected-secret', async () => {
+      for (const headers of [{}, { 'x-proxy-secret': 'wrong-secret' }]) {
+        const unauthorized = createResponseRecorder();
+        await handler({
+          method: 'POST',
+          headers,
+          body: { resource: 'shopee-api' }
+        }, unauthorized);
+        assert.equal(unauthorized.statusCode, 401);
+        assert.deepEqual(unauthorized.payload, { error: 'unauthorized' });
+      }
+    });
+    assert.equal(fetchCalls, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('Shopee API proxy relays only signed affiliate GraphQL operations to the fixed endpoint', async () => {
+  const apiBody = JSON.stringify({
+    query: 'mutation { generateShortLink(input: { originUrl: "https://shopee.com.br/product/123/456", subIds: ["tenant-sub"] }) { shortLink } }'
+  });
+  const authorization = `SHA256 Credential=tenant-app, Timestamp=1797150000, Signature=${'a'.repeat(64)}`;
+  let upstreamRequest;
+  await withProxySecret('proxy-secret', async () => {
+  const proxy = createProxyHandler({
+    fetch: async (input, init) => {
+      upstreamRequest = { url: String(input), init };
+      return Response.json({ data: { generateShortLink: { shortLink: 'https://s.shopee.com.br/short' } } });
+    }
+  });
+  const res = createResponseRecorder();
+  await proxy({
+    method: 'POST',
+    headers: { 'x-proxy-secret': 'proxy-secret' },
+    body: {
+      resource: 'shopee-api',
+      url: 'https://open-api.affiliate.shopee.com.br/graphql',
+      authorization,
+      body: apiBody
+    }
+  }, res);
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(upstreamRequest.url, 'https://open-api.affiliate.shopee.com.br/graphql');
+  assert.equal(upstreamRequest.init.method, 'POST');
+  assert.equal(upstreamRequest.init.redirect, 'error');
+  assert.equal(upstreamRequest.init.body, apiBody);
+  assert.equal(new Headers(upstreamRequest.init.headers).get('authorization'), authorization);
+  assert.deepEqual(JSON.parse(res.payload.body), {
+    data: { generateShortLink: { shortLink: 'https://s.shopee.com.br/short' } }
+  });
+
+  const blockedProxy = createProxyHandler({ fetch: async () => {
+    throw new Error('must not fetch unsupported API operations');
+  } });
+  const blocked = createResponseRecorder();
+  await blockedProxy({
+    method: 'POST',
+    headers: { 'x-proxy-secret': 'proxy-secret' },
+    body: {
+      resource: 'shopee-api',
+      url: 'https://attacker.example/graphql',
+      authorization,
+      body: apiBody
+    }
+  }, blocked);
+  assert.equal(blocked.statusCode, 400);
+  });
+});
+
+test('Shopee item proxy fetches exact item IDs and returns bounded JSON for tenant parsing', async () => {
+  const itemUrl = 'https://shopee.com.br/api/v4/item/get?shopid=123&itemid=456';
+  const proxy = createProxyHandler({
+    lookup: async () => [{ address: '93.184.216.34', family: 4 }],
+    fetch: async (input, init) => {
+      assert.equal(String(input), itemUrl);
+      assert.equal(init.redirect, 'error');
+      assert.equal(new Headers(init.headers).get('referer'), 'https://shopee.com.br/');
+      return Response.json({ data: { itemid: 456, shopid: 123, name: 'Produto real' } });
+    }
+  });
+  const res = createResponseRecorder();
+  await proxy({
+    method: 'GET',
+    query: { resource: 'shopee-item', shopid: '123', itemid: '456' }
+  }, res);
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.payload.status, 200);
+  assert.deepEqual(JSON.parse(res.payload.body), {
+    data: { itemid: 456, shopid: 123, name: 'Produto real' }
+  });
+});
+
+test('Shopee page proxy resolves short-page metadata destinations and returns product HTML', async () => {
+  const shortUrl = 'https://s.shopee.com.br/short-code';
+  const productUrl = 'https://shopee.com.br/product/123/456';
+  const requests = [];
+  const proxy = createProxyHandler({
+    fetch: async (input) => {
+      requests.push(String(input));
+      if (String(input) === shortUrl) {
+        return new Response(`<meta property="og:url" content="${productUrl}">`, {
+          status: 200,
+          headers: { 'content-type': 'text/html' }
+        });
+      }
+      return new Response('<h1>Produto Shopee</h1>', {
+        status: 200,
+        headers: { 'content-type': 'text/html' }
+      });
+    }
+  });
+  const res = createResponseRecorder();
+  await proxy({
+    method: 'GET',
+    query: { resource: 'shopee-page', url: shortUrl }
+  }, res);
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.payload.finalUrl, productUrl);
+  assert.match(res.payload.html, /Produto Shopee/);
+  assert.deepEqual(requests, [shortUrl, productUrl]);
+});
+
+test('Shopee image proxy returns image bytes and rejects non-image or external redirects', async () => {
+  const imageUrl = 'https://down-br.img.susercontent.com/file/product-hash';
+  const imageBytes = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+  const proxy = createProxyHandler({
+    lookup: async () => [{ address: '93.184.216.34', family: 4 }],
+    fetch: async (input, init) => {
+      assert.equal(String(input), imageUrl);
+      assert.equal(init.redirect, 'manual');
+      return new Response(imageBytes, { headers: { 'content-type': 'image/jpeg' } });
+    }
+  });
+  const res = createResponseRecorder();
+  await proxy({
+    method: 'GET',
+    query: { resource: 'shopee-image', url: imageUrl }
+  }, res);
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.headers['content-type'], 'image/jpeg');
+  assert.deepEqual(res.payload, imageBytes);
+
+  const blockedProxy = createProxyHandler({
+    lookup: async () => [{ address: '93.184.216.34', family: 4 }],
+    fetch: async () => new Response(null, {
+      status: 302,
+      headers: { location: 'https://outside.example/image.jpg' }
+    })
+  });
+  const blocked = createResponseRecorder();
+  await blockedProxy({
+    method: 'GET',
+    query: { resource: 'shopee-image', url: imageUrl }
+  }, blocked);
+  assert.equal(blocked.statusCode, 400);
+  assert.deepEqual(blocked.payload, { error: 'redirect_rejected' });
 });
