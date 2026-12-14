@@ -574,12 +574,16 @@ test('Amazon proxy reports redirect limit with its exact stage', async () => {
   assert.equal(res.payload.error, 'Amazon redirect limit exceeded');
 });
 
-test('Amazon proxy reports missing body reader as empty body at readHtml stage', async () => {
+test('Amazon proxy recovers from missing body reader and preserves empty-body failure', async () => {
+  const requestedUrls = [];
   const proxy = createProxyHandler({
-    fetch: async () => new Response(null, {
-      status: 200,
-      headers: { 'content-type': 'text/html' }
-    })
+    fetch: async (input) => {
+      requestedUrls.push(new URL(String(input)).toString());
+      return new Response(null, {
+        status: 200,
+        headers: { 'content-type': 'text/html' }
+      });
+    }
   });
   const res = createResponseRecorder();
 
@@ -588,10 +592,138 @@ test('Amazon proxy reports missing body reader as empty body at readHtml stage',
     query: { url: 'https://www.amazon.com.br/dp/B0ABCDEFGH' }
   }, res);
 
-  assert.equal(res.statusCode, 502);
+  assert.equal(res.statusCode, 200);
   assert.equal(res.payload.code, 'AMAZON_EMPTY_BODY');
   assert.equal(res.payload.stage, 'readHtml');
   assert.equal(res.payload.error, 'Amazon upstream response body is empty');
+  assert.equal(requestedUrls.length, 3);
+  assert.ok(requestedUrls.every((url) => new URL(url).hostname.endsWith('amazon.com.br')));
+});
+
+test('Amazon proxy recovers a blocked product URL through the canonical ASIN URL', async () => {
+  const requestedPaths = [];
+  const productHtml = `<html><head><meta property="og:image" content="https://m.media-amazon.com/images/I/product.jpg"></head><body><span id="productTitle">Recovered product</span>${' '.repeat(2_100)}</body></html>`;
+  const proxy = createProxyHandler({
+    fetch: async (input) => {
+      const url = new URL(String(input));
+      requestedPaths.push(`${url.pathname}${url.search}`);
+      if (url.pathname === '/dp/B0ABCDEFGH') {
+        return new Response('<html><body>Robot Check</body></html>', {
+          status: 503,
+          headers: { 'content-type': 'text/html' }
+        });
+      }
+      if (url.pathname === '/gp/product/B0ABCDEFGH') {
+        return new Response(productHtml, {
+          status: 200,
+          headers: { 'content-type': 'text/html' }
+        });
+      }
+      throw new Error('unexpected Amazon route');
+    }
+  });
+  const res = createResponseRecorder();
+
+  await proxy({
+    method: 'GET',
+    query: { url: 'https://www.amazon.com.br/dp/B0ABCDEFGH' }
+  }, res);
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.payload.shopeeHTTP, 200);
+  assert.equal(res.payload.debug_url, 'https://www.amazon.com.br/gp/product/B0ABCDEFGH');
+  assert.equal(res.payload.amazonHtml, productHtml);
+  assert.deepEqual(requestedPaths, ['/dp/B0ABCDEFGH', '/gp/product/B0ABCDEFGH']);
+  assert.equal(res.payload.code, undefined);
+});
+
+test('Amazon proxy searches by ASIN and fetches the discovered product URL through the proxy', async () => {
+  const requestedUrls = [];
+  const productUrl = 'https://www.amazon.com.br/gp/aw/d/B0ABCDEFGH';
+  const productHtml = `<html><head><meta property="og:image" content="https://m.media-amazon.com/images/I/product.jpg"></head><body><span id="productTitle">Recovered from ASIN search</span>${' '.repeat(2_100)}</body></html>`;
+  const proxy = createProxyHandler({
+    fetch: async (input) => {
+      const url = new URL(String(input));
+      requestedUrls.push(url.toString());
+      if (url.pathname === '/dp/B0ABCDEFGH' || url.pathname === '/gp/product/B0ABCDEFGH') {
+        return new Response('<html><body>Access Denied</body></html>', {
+          status: 503,
+          headers: { 'content-type': 'text/html' }
+        });
+      }
+      if (url.pathname === '/s' && url.searchParams.get('k') === 'B0ABCDEFGH') {
+        return new Response(`<html><body><a href="${productUrl}">Product</a>${' '.repeat(2_100)}</body></html>`, {
+          status: 200,
+          headers: { 'content-type': 'text/html' }
+        });
+      }
+      if (url.toString() === productUrl) {
+        return new Response(productHtml, {
+          status: 200,
+          headers: { 'content-type': 'text/html' }
+        });
+      }
+      throw new Error('unexpected Amazon route');
+    }
+  });
+  const res = createResponseRecorder();
+
+  await proxy({
+    method: 'GET',
+    query: { url: 'https://www.amazon.com.br/dp/B0ABCDEFGH' }
+  }, res);
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.payload.debug_url, productUrl);
+  assert.equal(res.payload.amazonHtml, productHtml);
+  assert.deepEqual(requestedUrls.map((value) => new URL(value).hostname), [
+    'www.amazon.com.br',
+    'www.amazon.com.br',
+    'www.amazon.com.br',
+    'www.amazon.com.br'
+  ]);
+  assert.ok(requestedUrls.some((value) => new URL(value).pathname === '/s'));
+});
+
+test('Amazon proxy retains usable HTML when the upstream stream fails mid-read', async () => {
+  const requestedPaths = [];
+  const partialHtml = `<html><head><meta property="og:image" content="https://m.media-amazon.com/images/I/product.jpg"></head><body><span id="productTitle">Partial stream product</span>${' '.repeat(2_100)}`;
+  const proxy = createProxyHandler({
+    fetch: async (input) => {
+      const url = new URL(String(input));
+      requestedPaths.push(`${url.pathname}${url.search}`);
+      if (url.pathname === '/dp/B0ABCDEFGH') {
+        let chunkSent = false;
+        return new Response(new ReadableStream({
+          pull(controller) {
+            if (!chunkSent) {
+              chunkSent = true;
+              controller.enqueue(Buffer.from(partialHtml));
+              return;
+            }
+            controller.error(new Error('simulated socket interruption'));
+          }
+        }), { status: 200, headers: { 'content-type': 'text/html' } });
+      }
+      return new Response('<html><body>Robot Check</body></html>', {
+        status: 503,
+        headers: { 'content-type': 'text/html' }
+      });
+    }
+  });
+  const res = createResponseRecorder();
+
+  await proxy({
+    method: 'GET',
+    query: { url: 'https://www.amazon.com.br/dp/B0ABCDEFGH' }
+  }, res);
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.payload.code, 'AMAZON_FETCH_EXCEPTION');
+  assert.equal(res.payload.stage, 'readHtml');
+  assert.ok(res.payload.amazonHtml.includes('Partial stream product'));
+  assert.ok(requestedPaths.length > 1);
+  assert.ok(requestedPaths.every((pathname) => pathname.includes('B0ABCDEFGH')));
 });
 
 test('Amazon proxy reports empty readable HTML in the success envelope', async () => {

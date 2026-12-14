@@ -30,6 +30,7 @@ const ALLOWED_HOSTS = [
 const MAX_REDIRECTS = 5;
 const MAX_HTML_BYTES = 500 * 1024;
 const MAX_AMAZON_HTML_BYTES = 1024 * 1024;
+const MAX_AMAZON_PROXY_RESPONSE_BYTES = MAX_AMAZON_HTML_BYTES + 64 * 1024;
 const MAX_MAGALU_HTML_BYTES = 1024 * 1024;
 const MAX_MAGALU_IMAGE_BYTES = 8 * 1024 * 1024;
 const MAX_SHOPEE_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -608,15 +609,27 @@ function isAllowedShopeeUrl(value) {
     );
 }
 
-async function readHtml(response, maxBytes = MAX_HTML_BYTES, truncateAtLimit = false) {
+async function readHtml(response, maxBytes = MAX_HTML_BYTES, truncateAtLimit = false, options = {}) {
   const reader = response.body?.getReader();
-  if (!reader) throw new Error('Shopee returned an empty response');
+  if (!reader) {
+    options.onEmptyBody?.();
+    if (options.tolerateReadFailure) return '';
+    throw new Error('Shopee returned an empty response');
+  }
 
   const chunks = [];
   let size = 0;
   try {
     while (true) {
-      const { done, value } = await reader.read();
+      let chunk;
+      try {
+        chunk = await reader.read();
+      } catch (error) {
+        if (!options.tolerateReadFailure) throw error;
+        options.onReadError?.(error);
+        break;
+      }
+      const { done, value } = chunk;
       if (done) break;
       if (size + value.byteLength > maxBytes) {
         if (truncateAtLimit) {
@@ -1052,6 +1065,136 @@ async function fetchShopeePage(initialUrl, signal, fetcher, resolveHost, magaluR
   throw new Error('Could not resolve Shopee page');
 }
 
+function amazonAsinFromUrl(value) {
+  try {
+    return new URL(value).pathname.match(/\/(?:dp|gp\/product|gp\/aw\/d)\/([A-Z0-9]{10})(?:\/|$)/i)?.[1]?.toUpperCase();
+  } catch {
+    return undefined;
+  }
+}
+
+function amazonFallbackUrls(rawUrl) {
+  const asin = amazonAsinFromUrl(rawUrl);
+  if (!asin) return [];
+  const original = new URL(rawUrl);
+  const domain = original.hostname.toLowerCase().endsWith('amazon.com.br')
+    ? 'amazon.com.br'
+    : 'amazon.com';
+  return [
+    `https://www.${domain}/gp/product/${asin}`,
+    `https://www.${domain}/s?k=${encodeURIComponent(asin)}`
+  ].filter((candidate, index, candidates) =>
+    candidate !== original.toString() && candidates.indexOf(candidate) === index
+  );
+}
+
+function amazonBlockedHtml(html) {
+  return /captcha|robot check|unusual traffic|automated access|access denied|sorry, we just need to make sure/i
+    .test(html.replace(/<[^>]*>/g, ' '));
+}
+
+function amazonReadFailure(response, html, readFailure) {
+  if (readFailure) return readFailure;
+  if (!html.trim()) {
+    return { error: 'Amazon upstream response body is empty', code: 'AMAZON_EMPTY_BODY', stage: 'readHtml' };
+  }
+  if (response.status >= 400) {
+    return {
+      error: 'Amazon upstream returned an HTTP error',
+      code: `AMAZON_UPSTREAM_HTTP_${response.status}`,
+      stage: 'fetchShopeePage'
+    };
+  }
+  if (amazonBlockedHtml(html)) {
+    return { error: 'Amazon upstream returned a blocked page', code: 'AMAZON_BLOCKED_RESPONSE', stage: 'readHtml' };
+  }
+  if (Buffer.byteLength(html) < 2_048) {
+    return { error: 'Amazon upstream response was too short', code: 'AMAZON_SHORT_RESPONSE', stage: 'readHtml' };
+  }
+  return undefined;
+}
+
+async function fetchAmazonPageWithFallback(rawUrl, signal, fetcher, resolveHost) {
+  const attemptedUrls = new Set([rawUrl]);
+  const readPage = async (candidateUrl) => {
+    try {
+      const page = await fetchShopeePage(candidateUrl, signal, fetcher, resolveHost, false);
+      let readFailure;
+      const html = await readHtml(page.response, MAX_AMAZON_HTML_BYTES, true, {
+        tolerateReadFailure: true,
+        onReadError: () => {
+          readFailure = {
+            error: 'Amazon response stream failed while reading',
+            code: 'AMAZON_FETCH_EXCEPTION',
+            stage: 'readHtml'
+          };
+        },
+        onEmptyBody: () => {
+          readFailure = {
+            error: 'Amazon upstream response body is empty',
+            code: 'AMAZON_EMPTY_BODY',
+            stage: 'readHtml'
+          };
+        }
+      });
+      return {
+        response: page.response,
+        url: page.url,
+        html,
+        failure: amazonReadFailure(page.response, html, readFailure)
+      };
+    } catch (error) {
+      const redirectLimit = error instanceof Error && error.message === 'Too many Shopee redirects';
+      const emptyBody = error instanceof Error && error.message === 'Shopee returned an empty response';
+      return {
+        response: undefined,
+        url: new URL(candidateUrl),
+        html: '',
+        failure: {
+          error: redirectLimit
+            ? 'Amazon redirect limit exceeded'
+            : emptyBody
+              ? 'Amazon upstream response body is empty'
+              : 'Amazon upstream request failed',
+          code: redirectLimit
+            ? 'AMAZON_REDIRECT_LIMIT'
+            : emptyBody
+              ? 'AMAZON_EMPTY_BODY'
+              : 'AMAZON_FETCH_EXCEPTION',
+          stage: emptyBody ? 'readHtml' : 'fetchShopeePage'
+        }
+      };
+    }
+  };
+
+  let bestPage = await readPage(rawUrl);
+  if (!bestPage.failure) return bestPage;
+
+  for (const fallbackUrl of amazonFallbackUrls(rawUrl)) {
+    if (attemptedUrls.has(fallbackUrl)) continue;
+    attemptedUrls.add(fallbackUrl);
+    const fallbackPage = await readPage(fallbackUrl);
+    if (fallbackUrl.includes('/s?')) {
+      let recoveredProduct = false;
+      const productUrl = extractAmazonProductUrlFromHtml(fallbackPage.html);
+      if (productUrl && !attemptedUrls.has(productUrl)) {
+        attemptedUrls.add(productUrl);
+        const productPage = await readPage(productUrl);
+        if (!productPage.failure) return productPage;
+        bestPage = productPage;
+        recoveredProduct = true;
+      }
+      if (!recoveredProduct && fallbackPage.failure && fallbackPage.html.length > bestPage.html.length) {
+        bestPage = fallbackPage;
+      }
+      continue;
+    }
+    if (!fallbackPage.failure) return fallbackPage;
+    if (fallbackPage.html.length > bestPage.html.length) bestPage = fallbackPage;
+  }
+  return bestPage;
+}
+
 export const config = { regions: ['gru1'] };
 
 export function createProxyHandler(dependencies = {}) {
@@ -1244,18 +1387,40 @@ export function createProxyHandler(dependencies = {}) {
     const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
     let amazonStage = 'proxy_handler';
     try {
-      amazonStage = 'fetchShopeePage';
-      const { response, url } = await fetchShopeePage(
-        rawUrl, controller.signal, fetcher, resolveHost, magaluRequest
-      );
-      const amazonShortRequest = isAmazonShortUrl(rawUrl);
-      const magaluShortRequest = isMagaluShortUrl(rawUrl);
-      amazonStage = 'readHtml';
-      const html = amazonShortRequest
-        ? await readHtml(response, MAX_AMAZON_HTML_BYTES, true)
-        : magaluRequest
+      let response;
+      let url;
+      let html;
+      let amazonFailure;
+      if (amazonRequest) {
+        const amazonPage = await fetchAmazonPageWithFallback(
+          rawUrl, controller.signal, fetcher, resolveHost
+        );
+        response = amazonPage.response;
+        url = amazonPage.url;
+        html = amazonPage.html;
+        amazonFailure = amazonPage.failure;
+        amazonStage = amazonFailure?.stage ?? 'fetchShopeePage';
+        if (!response) {
+          return res.status(502).json({
+            error: amazonFailure?.error ?? 'Amazon upstream request failed',
+            code: amazonFailure?.code ?? 'AMAZON_FETCH_EXCEPTION',
+            stage: amazonFailure?.stage ?? 'fetchShopeePage'
+          });
+        }
+      } else {
+        amazonStage = 'fetchShopeePage';
+        const page = await fetchShopeePage(
+          rawUrl, controller.signal, fetcher, resolveHost, magaluRequest
+        );
+        response = page.response;
+        url = page.url;
+        amazonStage = 'readHtml';
+        html = magaluRequest
           ? await readHtml(response, MAX_MAGALU_HTML_BYTES, true)
           : await readHtml(response);
+      }
+      const amazonShortRequest = isAmazonShortUrl(rawUrl);
+      const magaluShortRequest = isMagaluShortUrl(rawUrl);
       if (req.query?.resource === 'shopee-page') {
         const isShopeeHost = (hostname) => {
           const host = hostname.toLowerCase();
@@ -1315,25 +1480,11 @@ export function createProxyHandler(dependencies = {}) {
       const metadata = rawMetadata
         ? await validateMagaluMetadataImage(rawMetadata, url, resolveHost)
         : null;
-      const amazonFailure = amazonRequest
-        ? !html.trim()
-          ? {
-              error: 'Amazon upstream response body is empty',
-              code: 'AMAZON_EMPTY_BODY',
-              stage: 'readHtml'
-            }
-          : response.status >= 400
-            ? {
-                error: 'Amazon upstream returned an HTTP error',
-                code: `AMAZON_UPSTREAM_HTTP_${response.status}`,
-                stage: 'fetchShopeePage'
-              }
-            : {}
-        : {};
       return res.status(200).json({
         serverRegion: process.env.VERCEL_REGION ?? 'gru1',
         shopeeHTTP: response.status,
-        ...amazonFailure,
+        ...(amazonFailure ?? {}),
+        ...(amazonRequest ? { amazonHtml: html } : {}),
         ...(!magaluProductRequest ? {
           debug_url: amazonShortRequest ? finalAmazonUrl : extractedUrl ?? url.toString()
         } : {}),
