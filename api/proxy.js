@@ -1238,15 +1238,19 @@ export function createProxyHandler(dependencies = {}) {
       (magaluRequest && !MAGALU_ALLOWED_HOSTS.has(inputUrl.hostname.toLowerCase()))) {
       return res.status(400).json({ error: 'unsupported Magalu host' });
     }
+    const amazonRequest = isAmazonShortUrl(rawUrl) || isAmazonProductUrl(rawUrl);
 
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    let amazonStage = 'proxy_handler';
     try {
+      amazonStage = 'fetchShopeePage';
       const { response, url } = await fetchShopeePage(
         rawUrl, controller.signal, fetcher, resolveHost, magaluRequest
       );
       const amazonShortRequest = isAmazonShortUrl(rawUrl);
       const magaluShortRequest = isMagaluShortUrl(rawUrl);
+      amazonStage = 'readHtml';
       const html = amazonShortRequest
         ? await readHtml(response, MAX_AMAZON_HTML_BYTES, true)
         : magaluRequest
@@ -1285,6 +1289,7 @@ export function createProxyHandler(dependencies = {}) {
           html: contentType?.includes('html') || contentType?.includes('json') ? pageHtml : ''
         });
       }
+      amazonStage = 'proxy_response_parse';
       const extractedUrl = isShopeeShortUrl(url.toString())
         ? extractShopeeUrlFromHtml(html)
         : isAmazonShortUrl(url.toString())
@@ -1296,7 +1301,11 @@ export function createProxyHandler(dependencies = {}) {
         ? extractedUrl ?? (isAmazonProductUrl(url.toString()) ? url.toString() : null)
         : undefined;
       if (amazonShortRequest && !finalAmazonUrl) {
-        return res.status(422).json({ error: 'could not extract a final Amazon product URL' });
+        return res.status(422).json({
+          error: 'could not extract a final Amazon product URL',
+          code: 'AMAZON_SHORT_LINK_UNRESOLVED',
+          stage: 'proxy_response_parse'
+        });
       }
       const magaluProductRequest = magaluRequest && isMagaluProductUrl(url.toString());
       const upstreamContentType = response.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase() ?? null;
@@ -1306,9 +1315,25 @@ export function createProxyHandler(dependencies = {}) {
       const metadata = rawMetadata
         ? await validateMagaluMetadataImage(rawMetadata, url, resolveHost)
         : null;
+      const amazonFailure = amazonRequest
+        ? !html.trim()
+          ? {
+              error: 'Amazon upstream response body is empty',
+              code: 'AMAZON_EMPTY_BODY',
+              stage: 'readHtml'
+            }
+          : response.status >= 400
+            ? {
+                error: 'Amazon upstream returned an HTTP error',
+                code: `AMAZON_UPSTREAM_HTTP_${response.status}`,
+                stage: 'fetchShopeePage'
+              }
+            : {}
+        : {};
       return res.status(200).json({
         serverRegion: process.env.VERCEL_REGION ?? 'gru1',
         shopeeHTTP: response.status,
+        ...amazonFailure,
         ...(!magaluProductRequest ? {
           debug_url: amazonShortRequest ? finalAmazonUrl : extractedUrl ?? url.toString()
         } : {}),
@@ -1326,6 +1351,23 @@ export function createProxyHandler(dependencies = {}) {
     } catch (error) {
       const message = error instanceof Error ? error.message : 'request failed';
       const status = error instanceof Error && error.name === 'AbortError' ? 504 : 502;
+      if (amazonRequest) {
+        const code = amazonStage === 'fetchShopeePage' && message === 'Too many Shopee redirects'
+          ? 'AMAZON_REDIRECT_LIMIT'
+          : amazonStage === 'readHtml' && message === 'Shopee returned an empty response'
+            ? 'AMAZON_EMPTY_BODY'
+            : 'AMAZON_FETCH_EXCEPTION';
+        const safeMessage = code === 'AMAZON_REDIRECT_LIMIT'
+          ? 'Amazon redirect limit exceeded'
+          : code === 'AMAZON_EMPTY_BODY'
+            ? 'Amazon upstream response body is empty'
+            : 'Amazon upstream request failed';
+        return res.status(status).json({
+          error: safeMessage,
+          code,
+          stage: amazonStage
+        });
+      }
       return res.status(status).json({ error: message });
     } finally {
       clearTimeout(timeout);

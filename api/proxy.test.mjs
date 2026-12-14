@@ -499,7 +499,11 @@ test('Amazon short-link proxy refuses homepage and alias fallbacks as final prod
       query: { url: 'https://amzlink.to/oferta' }
     }, res);
     assert.equal(responseStatus, 422);
-    assert.deepEqual(payload, { error: 'could not extract a final Amazon product URL' });
+    assert.deepEqual(payload, {
+      error: 'could not extract a final Amazon product URL',
+      code: 'AMAZON_SHORT_LINK_UNRESOLVED',
+      stage: 'proxy_response_parse'
+    });
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -548,6 +552,84 @@ test('resolves Amazon short-link aliases through the proxy', async () => {
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test('Amazon proxy reports redirect limit with its exact stage', async () => {
+  const proxy = createProxyHandler({
+    fetch: async () => new Response(null, {
+      status: 302,
+      headers: { location: 'https://www.amazon.com.br/dp/B0ABCDEFGH' }
+    })
+  });
+  const res = createResponseRecorder();
+
+  await proxy({
+    method: 'GET',
+    query: { url: 'https://amzn.to/example' }
+  }, res);
+
+  assert.equal(res.statusCode, 502);
+  assert.equal(res.payload.code, 'AMAZON_REDIRECT_LIMIT');
+  assert.equal(res.payload.stage, 'fetchShopeePage');
+  assert.equal(res.payload.error, 'Amazon redirect limit exceeded');
+});
+
+test('Amazon proxy reports missing body reader as empty body at readHtml stage', async () => {
+  const proxy = createProxyHandler({
+    fetch: async () => new Response(null, {
+      status: 200,
+      headers: { 'content-type': 'text/html' }
+    })
+  });
+  const res = createResponseRecorder();
+
+  await proxy({
+    method: 'GET',
+    query: { url: 'https://www.amazon.com.br/dp/B0ABCDEFGH' }
+  }, res);
+
+  assert.equal(res.statusCode, 502);
+  assert.equal(res.payload.code, 'AMAZON_EMPTY_BODY');
+  assert.equal(res.payload.stage, 'readHtml');
+  assert.equal(res.payload.error, 'Amazon upstream response body is empty');
+});
+
+test('Amazon proxy reports empty readable HTML in the success envelope', async () => {
+  const proxy = createProxyHandler({
+    fetch: async () => new Response('', {
+      status: 200,
+      headers: { 'content-type': 'text/html' }
+    })
+  });
+  const res = createResponseRecorder();
+
+  await proxy({
+    method: 'GET',
+    query: { url: 'https://www.amazon.com.br/dp/B0ABCDEFGH' }
+  }, res);
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.payload.code, 'AMAZON_EMPTY_BODY');
+  assert.equal(res.payload.stage, 'readHtml');
+  assert.equal(res.payload.debug_html_snippet, '');
+});
+
+test('Amazon proxy classifies fetch exceptions without exposing internal error text', async () => {
+  const proxy = createProxyHandler({
+    fetch: async () => { throw new Error('internal URL or transport details'); }
+  });
+  const res = createResponseRecorder();
+
+  await proxy({
+    method: 'GET',
+    query: { url: 'https://www.amazon.com.br/dp/B0ABCDEFGH?tag=private' }
+  }, res);
+
+  assert.equal(res.statusCode, 502);
+  assert.equal(res.payload.code, 'AMAZON_FETCH_EXCEPTION');
+  assert.equal(res.payload.stage, 'fetchShopeePage');
+  assert.equal(res.payload.error, 'Amazon upstream request failed');
+  assert.doesNotMatch(JSON.stringify(res.payload), /internal URL|tag=private|B0ABCDEFGH/);
 });
 
 test('resolves amzn.divulgador.link and preserves encoded Amazon query characters', async () => {
