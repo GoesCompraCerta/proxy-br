@@ -29,8 +29,9 @@ const ALLOWED_HOSTS = [
 ];
 const MAX_REDIRECTS = 5;
 const MAX_HTML_BYTES = 500 * 1024;
-const MAX_AMAZON_HTML_BYTES = 1024 * 1024;
-const MAX_AMAZON_PROXY_RESPONSE_BYTES = MAX_AMAZON_HTML_BYTES + 64 * 1024;
+// Amazon product pages can exceed 1 MB. Keep a bounded 5 MB read for Amazon only.
+const MAX_AMAZON_HTML_BYTES = 5 * 1024 * 1024;
+const MAX_AMAZON_PROXY_RESPONSE_BYTES = 6 * 1024 * 1024;
 const MAX_MAGALU_HTML_BYTES = 1024 * 1024;
 const MAX_MAGALU_IMAGE_BYTES = 8 * 1024 * 1024;
 const MAX_SHOPEE_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -876,6 +877,152 @@ function getOgImage(html, pageUrl) {
   return null;
 }
 
+function extractAmazonMetadata(html, pageUrl) {
+  const decode = (value) => htmlText(decodeCandidate(value ?? ''));
+  const title = html.match(/<span\b[^>]*\bid=["']productTitle["'][^>]*>([\s\S]*?)<\/span>/i)?.[1]
+    ?? html.match(/<h1\b[^>]*>([\s\S]*?)<\/h1>/i)?.[1]
+    ?? html.match(/<meta\b[^>]*(?:property|name)=["']og:title["'][^>]*content=["']([^"']+)/i)?.[1]
+    ?? null;
+
+  const whole = html.match(/<span\b[^>]*class=["'][^"']*a-price-whole[^"']*["'][^>]*>([\s\S]*?)<\/span>/i)?.[1]
+    ?? null;
+  const fraction = html.match(/<span\b[^>]*class=["'][^"']*a-price-fraction[^"']*["'][^>]*>([\s\S]*?)<\/span>/i)?.[1]
+    ?? null;
+  let price = null;
+  if (whole) {
+    const wholeText = htmlText(whole).replace(/\D/g, '');
+    const fractionText = fraction ? htmlText(fraction).replace(/\D/g, '') : '';
+    if (wholeText) {
+      price = fractionText
+        ? `R$ ${wholeText.replace(/(\d)(?=(\d{3})+$)/g, '$1.')},${fractionText}`
+        : `R$ ${wholeText.replace(/(\d)(?=(\d{3})+$)/g, '$1.')}`;
+    }
+  }
+  if (!price) {
+    const offscreen = [...html.matchAll(/<span\b[^>]*class=["'][^"']*a-offscreen[^"']*["'][^>]*>([\s\S]*?)<\/span>/gi)]
+      .map((match) => htmlText(match[1] ?? ''))
+      .find((value) => /R\$\s*[\d.]+(?:,\d{1,2})?/.test(value));
+    if (offscreen) price = offscreen.match(/R\$\s*[\d.]+(?:,\d{1,2})?/i)?.[0]?.replace(/\s+/g, ' ') ?? null;
+  }
+  if (!price) {
+    const modernContainer = html.match(/<(?:span|div)\b[^>]*(?:id|class)=["'][^"']*(?:corePriceDisplay_desktop_feature_div|corePrice_feature_div|apex_desktop|apex_offerDisplay_desktop|twister-plus-inline-twister|priceToPay|apexPriceToPay|buyingPrice|priceInsideBuyBox_feature_div)[^"']*["'][^>]*>([\s\S]*?)<\/(?:span|div)>/i)?.[1] ?? '';
+    const modernWhole = modernContainer.match(/class=["'][^"']*a-price-whole[^"']*["'][^>]*>([\s\S]*?)<\/span>/i)?.[1];
+    const modernFraction = modernContainer.match(/class=["'][^"']*a-price-fraction[^"']*["'][^>]*>([\s\S]*?)<\/span>/i)?.[1];
+    if (modernWhole) {
+      const wholeText = htmlText(modernWhole).replace(/\D/g, '');
+      const fractionText = modernFraction ? htmlText(modernFraction).replace(/\D/g, '') : '';
+      if (wholeText) price = fractionText
+        ? `R$ ${wholeText.replace(/(\d)(?=(\d{3})+$)/g, '$1.')},${fractionText}`
+        : `R$ ${wholeText.replace(/(\d)(?=(\d{3})+$)/g, '$1.')}`;
+    }
+  }
+  if (!price) {
+    for (const match of html.matchAll(/<script\b[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
+      try {
+        const parsed = JSON.parse(htmlText(match[1] ?? '').trim());
+        const visit = (value) => {
+          if (Array.isArray(value)) return value.map(visit).find(Boolean);
+          if (!value || typeof value !== 'object') return null;
+          const record = value;
+          const offers = Array.isArray(record.offers) ? record.offers : record.offers && typeof record.offers === 'object' ? [record.offers] : [];
+          for (const offer of offers) {
+            if (!offer || typeof offer !== 'object') continue;
+            const spec = offer.priceSpecification && typeof offer.priceSpecification === 'object' ? offer.priceSpecification : null;
+            const candidate = offer.price ?? offer.lowPrice ?? spec?.price ?? spec?.minPrice ?? null;
+            if (candidate !== null && candidate !== undefined) {
+              const raw = String(candidate).replace(/[^\d,.]/g, '').replace(/\./g, '').replace(',', '.');
+              const amount = Number(raw);
+              if (Number.isFinite(amount) && amount >= 0) {
+                return `R$ ${new Intl.NumberFormat('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(amount)}`;
+              }
+            }
+          }
+          return Object.values(record).map(visit).find(Boolean);
+        };
+        price = visit(parsed);
+        if (price) break;
+      } catch {
+        continue;
+      }
+    }
+  }
+
+  let imageUrl = null;
+  const landingMatch = html.match(/<img\b[^>]*\bid=["']landingImage["'][^>]*>/i)?.[0] ?? null;
+  if (landingMatch) {
+    const oldHires = getAttribute(landingMatch, 'data-old-hires');
+    if (oldHires) imageUrl = oldHires;
+  }
+  if (!imageUrl) {
+    const dynamic = landingMatch ? getAttribute(landingMatch, 'data-a-dynamic-image') : null;
+    if (dynamic) {
+      try {
+        const map = JSON.parse(dynamic.replace(/&quot;/gi, '"'));
+        if (map && typeof map === 'object' && !Array.isArray(map)) {
+          imageUrl = Object.entries(map)
+            .sort((left, right) => {
+              const ld = Array.isArray(left[1]) ? left[1] : [];
+              const rd = Array.isArray(right[1]) ? right[1] : [];
+              return (Math.max(Number(rd[0]) || 0, Number(rd[1]) || 0)) -
+                (Math.max(Number(ld[0]) || 0, Number(ld[1]) || 0));
+            })[0]?.[0] ?? null;
+        }
+      } catch {
+        imageUrl = null;
+      }
+    }
+  }
+  if (!imageUrl) {
+    for (const match of html.matchAll(/<script\b[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
+      try {
+        const parsed = JSON.parse(htmlText(match[1] ?? '').trim());
+        const visit = (value) => {
+          if (Array.isArray(value)) return value.map(visit).find(Boolean);
+          if (!value || typeof value !== 'object') return null;
+          const record = value;
+          const rawImage = record.image ?? record.contentUrl ?? record.thumbnailUrl ?? null;
+          if (Array.isArray(rawImage)) {
+            for (const candidate of rawImage) {
+              const url = typeof candidate === 'string' ? candidate : candidate && typeof candidate === 'object' ? candidate.url ?? candidate.contentUrl : null;
+              if (typeof url === 'string') return url;
+            }
+          }
+          if (typeof rawImage === 'string') return rawImage;
+          if (rawImage && typeof rawImage === 'object') return rawImage.url ?? rawImage.contentUrl ?? null;
+          return Object.values(record).map(visit).find(Boolean);
+        };
+        const jsonImage = visit(parsed);
+        if (jsonImage) {
+          imageUrl = jsonImage;
+          break;
+        }
+      } catch {
+        continue;
+      }
+    }
+  }
+  if (!imageUrl) imageUrl = getOgImage(html, pageUrl);
+
+  if (imageUrl) {
+    try {
+      const absolute = new URL(imageUrl, pageUrl);
+      if (absolute.protocol === 'https:' && !absolute.username && !absolute.password) {
+        imageUrl = absolute.toString();
+      } else {
+        imageUrl = null;
+      }
+    } catch {
+      imageUrl = null;
+    }
+  }
+
+  return {
+    ...(title ? { title: decode(title) } : {}),
+    ...(price ? { price } : {}),
+    ...(imageUrl ? { imageUrl } : {})
+  };
+}
+
 function htmlText(value) {
   return value
     .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
@@ -1480,11 +1627,14 @@ export function createProxyHandler(dependencies = {}) {
       const metadata = rawMetadata
         ? await validateMagaluMetadataImage(rawMetadata, url, resolveHost)
         : null;
+      const amazonMetadata = amazonRequest
+        ? extractAmazonMetadata(html, url)
+        : null;
       return res.status(200).json({
         serverRegion: process.env.VERCEL_REGION ?? 'gru1',
         shopeeHTTP: response.status,
         ...(amazonFailure ?? {}),
-        ...(amazonRequest ? { amazonHtml: html } : {}),
+        ...(amazonRequest ? { amazonHtml: html, amazonMetadata } : {}),
         ...(!magaluProductRequest ? {
           debug_url: amazonShortRequest ? finalAmazonUrl : extractedUrl ?? url.toString()
         } : {}),

@@ -472,6 +472,61 @@ test('rejects Amazon home pages and short links as product URLs', () => {
   );
 });
 
+test('Amazon proxy preserves HTML beyond 1 MB for product metadata parsing', async () => {
+  const html = `<html><body>${' '.repeat(1_050_000)}
+    <span id="productTitle">Amazon Echo Dot</span>
+    <span class="a-price-whole">349</span>
+    <span class="a-price-fraction">90</span>
+    <img id="landingImage" data-old-hires="https://m.media-amazon.com/images/I/echo-dot-large.jpg">
+  </body></html>`;
+  const proxy = createProxyHandler({
+    fetch: async () => new Response(html, {
+      status: 200,
+      headers: { 'content-type': 'text/html' }
+    })
+  });
+  const res = createResponseRecorder();
+
+  await proxy({
+    method: 'GET',
+    query: { url: 'https://www.amazon.com.br/dp/B0ABCDEFGH' }
+  }, res);
+
+  assert.equal(res.statusCode, 200);
+  assert.ok(res.payload.amazonHtml.length > 1_024 * 1024);
+  assert.match(res.payload.amazonHtml, /a-price-whole/);
+  assert.match(res.payload.amazonHtml, /data-old-hires/);
+});
+
+test('Amazon proxy returns structured price and image metadata from modern HTML', async () => {
+  const html = `<html><body>
+    <span id="productTitle">Amazon Echo Dot</span>
+    <div id="corePriceDisplay_desktop_feature_div">
+      <span class="a-price-whole">349</span>
+      <span class="a-price-fraction">90</span>
+    </div>
+    <img id="landingImage" src="https://m.media-amazon.com/images/I/placeholder.jpg" data-old-hires="https://m.media-amazon.com/images/I/echo-dot-large.jpg">
+  </body></html>`;
+  const proxy = createProxyHandler({
+    fetch: async () => new Response(html, {
+      status: 200,
+      headers: { 'content-type': 'text/html' }
+    })
+  });
+  const res = createResponseRecorder();
+
+  await proxy({
+    method: 'GET',
+    query: { url: 'https://www.amazon.com.br/dp/B0ABCDEFGH' }
+  }, res);
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.payload.amazonMetadata.title, 'Amazon Echo Dot');
+  assert.equal(res.payload.amazonMetadata.price, 'R$ 349,90');
+  assert.equal(res.payload.amazonMetadata.imageUrl, 'https://m.media-amazon.com/images/I/echo-dot-large.jpg');
+  assert.doesNotMatch(JSON.stringify(res.payload.amazonMetadata), /B0ABCDEFGH|placeholder\.jpg/);
+});
+
 test('Amazon short-link proxy refuses homepage and alias fallbacks as final product URLs', async () => {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async () => new Response(
